@@ -10,19 +10,42 @@ const DATA_DIR = path.resolve(process.env.BINGWA_DATA_DIR || path.join(__dirname
 const BACKUP_DIR = path.resolve(process.env.BINGWA_BACKUP_DIR || path.join(__dirname, 'backups'));
 const STATE_FILE = path.join(DATA_DIR, 'bingwa_db.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session_secret');
+const LOCKOUT_FILE = path.join(DATA_DIR, 'security_lockouts.json');
+const AUDIT_LOG_FILE = path.join(DATA_DIR, 'security_audit.jsonl');
 
 const PORT = Number(process.env.PORT || 4000);
 const HOST = process.env.HOST || '0.0.0.0';
 const API_TOKEN = (process.env.BINGWA_API_TOKEN || '').trim();
 const CORS_ORIGIN = (process.env.BINGWA_CORS_ORIGIN || '').trim();
 const MAX_BODY_BYTES = Number(process.env.BINGWA_MAX_BODY_BYTES || 60 * 1024 * 1024);
+const MAX_AUTH_BODY_BYTES = 8 * 1024; // Strict 8 KB cap on login payloads
 
 const PBKDF2_ITERATIONS = 100_000;
-const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8-hour signed shift token
-const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const LOGIN_MAX_FAILURES = 5;
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8-hour shift token
+const LOGIN_MAX_FAILURES = 4; // Strict 4-attempt limit before lockout
+const LOGIN_LOCKOUT_MS = 30 * 60 * 1000; // 30-minute lockout
+const SCANNER_BAN_MS = 60 * 60 * 1000; // 60-minute IP ban for exploit scanners
 const API_RATE_WINDOW_MS = 60 * 1000; // 1 minute
 const API_RATE_MAX_REQUESTS = 300;
+
+const SCANNER_UA_REGEX =
+  /\b(sqlmap|nikto|masscan|zgrab|nmap|hydra|gobuster|dirbuster|nuclei|acunetix|wpscan|havij|nessus)\b/i;
+
+const PROBE_PATH_PREFIXES = [
+  '/.env',
+  '/.git',
+  '/.aws',
+  '/wp-login',
+  '/wp-admin',
+  '/xmlrpc.php',
+  '/phpmyadmin',
+  '/pma',
+  '/config.php',
+  '/vendor/phpunit',
+  '/actuator',
+  '/cgi-bin',
+  '/shell.php',
+];
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -37,6 +60,19 @@ function logServer(level, context, message, err) {
     console.warn(line);
   } else {
     console.log(line);
+  }
+}
+
+function appendSecurityAudit(event, meta = {}) {
+  try {
+    const entry = JSON.stringify({
+      ts: new Date().toISOString(),
+      event,
+      ...meta,
+    });
+    fs.appendFileSync(AUDIT_LOG_FILE, `${entry}\n`, 'utf8');
+  } catch (err) {
+    logServer('WARN', 'AuditLog', 'Failed to append immutable security audit entry', err);
   }
 }
 
@@ -60,8 +96,52 @@ function loadOrCreateSessionSecret() {
 
 const SESSION_SECRET = loadOrCreateSessionSecret();
 const revokedSessionJtis = new Set();
-const loginFailureStore = new Map();
 const apiRateStore = new Map();
+const scannerProbeHits = new Map();
+
+function loadPersistedLockouts() {
+  try {
+    if (!fs.existsSync(LOCKOUT_FILE)) return new Map();
+    const parsed = JSON.parse(fs.readFileSync(LOCKOUT_FILE, 'utf8'));
+    const now = Date.now();
+    const map = new Map();
+    if (parsed && typeof parsed === 'object') {
+      for (const [key, val] of Object.entries(parsed)) {
+        if (!val || typeof val !== 'object') continue;
+        const lockedUntil = typeof val.lockedUntil === 'number' ? val.lockedUntil : 0;
+        const attempts = Array.isArray(val.attempts)
+          ? val.attempts.filter((ts) => typeof ts === 'number' && now - ts < LOGIN_LOCKOUT_MS)
+          : [];
+        if (lockedUntil > now || attempts.length > 0) {
+          map.set(key, { attempts, lockedUntil });
+        }
+      }
+    }
+    return map;
+  } catch (err) {
+    logServer('WARN', 'LockoutStore', 'Could not read persisted lockout file', err);
+    return new Map();
+  }
+}
+
+const lockoutStore = loadPersistedLockouts();
+
+function persistLockouts() {
+  try {
+    const obj = {};
+    const now = Date.now();
+    for (const [k, v] of lockoutStore.entries()) {
+      if ((v.lockedUntil && v.lockedUntil > now) || (v.attempts && v.attempts.length > 0)) {
+        obj[k] = v;
+      }
+    }
+    const tmp = `${LOCKOUT_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+    fs.renameSync(tmp, LOCKOUT_FILE);
+  } catch (err) {
+    logServer('WARN', 'LockoutStore', 'Failed to persist lockouts', err);
+  }
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -86,14 +166,50 @@ const NO_CACHE_FILES = new Set([
   '/sw.js',
   '/version.json',
   '/manifest.webmanifest',
+  '/robots.txt',
 ]);
 
+function isPrivateOrLoopbackIp(ip) {
+  const clean = String(ip || '').replace(/^::ffff:/, '');
+  return (
+    clean === '127.0.0.1' ||
+    clean === '::1' ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    clean.startsWith('100.64.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(clean)
+  );
+}
+
 function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
+  const remote = req.socket?.remoteAddress || 'unknown';
+  // Only trust forwarding headers when traffic arrives via a local/private reverse proxy (Railway / Cloudflare / Nginx)
+  if (isPrivateOrLoopbackIp(remote)) {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+      return cfIp.trim();
+    }
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) {
+      // Take the rightmost proxy-appended IP so attackers cannot bypass rate limits by spoofing the leftmost entry
+      const parts = fwd
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
+    }
   }
-  return req.socket?.remoteAddress || 'unknown';
+  return remote;
+}
+
+function getDeviceFingerprintHeader(req) {
+  const raw = String(req.headers['x-device-fingerprint'] || '').trim();
+  if (!raw || raw.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(raw)) return null;
+  return raw;
+}
+
+function getDeviceLabelHeader(req) {
+  return String(req.headers['x-device-label'] || 'Unknown Device').slice(0, 64);
 }
 
 function checkRateLimit(store, key, maxHits, windowMs) {
@@ -110,27 +226,86 @@ function checkRateLimit(store, key, maxHits, windowMs) {
   return { allowed: true, retryAfterSec: 0 };
 }
 
-function checkLoginLockout(key) {
+function checkKeysLocked(keys) {
   const now = Date.now();
-  const hits = (loginFailureStore.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
-  loginFailureStore.set(key, hits);
-  if (hits.length >= LOGIN_MAX_FAILURES) {
-    const oldest = hits[0] || now;
-    const retryAfterSec = Math.max(1, Math.ceil((LOGIN_WINDOW_MS - (now - oldest)) / 1000));
-    return { locked: true, retryAfterSec };
+  let maxRemainingMs = 0;
+  for (const key of keys) {
+    if (!key) continue;
+    const rec = lockoutStore.get(key);
+    if (rec?.lockedUntil && now < rec.lockedUntil) {
+      maxRemainingMs = Math.max(maxRemainingMs, rec.lockedUntil - now);
+    }
+  }
+  if (maxRemainingMs > 0) {
+    return { locked: true, retryAfterSec: Math.max(1, Math.ceil(maxRemainingMs / 1000)) };
   }
   return { locked: false, retryAfterSec: 0 };
 }
 
-function recordLoginFailure(key) {
+function forceLockKeys(keys, durationMs = LOGIN_LOCKOUT_MS) {
   const now = Date.now();
-  const hits = (loginFailureStore.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
-  hits.push(now);
-  loginFailureStore.set(key, hits);
+  const lockedUntil = now + durationMs;
+  for (const key of keys) {
+    if (!key) continue;
+    lockoutStore.set(key, { attempts: [now, now, now, now], lockedUntil });
+  }
+  persistLockouts();
+  return Math.ceil(durationMs / 1000);
 }
 
-function clearLoginFailures(key) {
-  loginFailureStore.delete(key);
+function recordLoginFailures(keys) {
+  const now = Date.now();
+  let lockedNow = false;
+  let minRemaining = LOGIN_MAX_FAILURES;
+
+  for (const key of keys) {
+    if (!key) continue;
+    const current = lockoutStore.get(key) || { attempts: [], lockedUntil: 0 };
+    const recent = current.attempts.filter((ts) => now - ts < LOGIN_LOCKOUT_MS);
+    recent.push(now);
+    if (recent.length >= LOGIN_MAX_FAILURES) {
+      lockoutStore.set(key, { attempts: recent, lockedUntil: now + LOGIN_LOCKOUT_MS });
+      lockedNow = true;
+      minRemaining = 0;
+    } else {
+      lockoutStore.set(key, { attempts: recent, lockedUntil: current.lockedUntil || 0 });
+      minRemaining = Math.min(minRemaining, LOGIN_MAX_FAILURES - recent.length);
+    }
+  }
+  persistLockouts();
+  return {
+    lockedNow,
+    remainingAttempts: minRemaining,
+    retryAfterSec: lockedNow ? Math.ceil(LOGIN_LOCKOUT_MS / 1000) : 0,
+  };
+}
+
+function clearLoginFailures(keys) {
+  let changed = false;
+  for (const key of keys) {
+    if (key && lockoutStore.has(key)) {
+      lockoutStore.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) persistLockouts();
+}
+
+function isOriginAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // Non-CORS / same-origin direct client or curl/test
+  const hostHeader = req.headers.host || '';
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.host === hostHeader) return true;
+  } catch {
+    return false;
+  }
+  if (CORS_ORIGIN) {
+    const allowed = CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+    return allowed.includes(origin);
+  }
+  return false;
 }
 
 function buildSecurityHeaders(req) {
@@ -139,6 +314,7 @@ function buildSecurityHeaders(req) {
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(self)',
+    'X-Robots-Tag': 'noindex, nofollow, noarchive',
     'Content-Security-Policy':
       "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
   };
@@ -155,7 +331,8 @@ function buildSecurityHeaders(req) {
       headers['Access-Control-Allow-Origin'] = allowedOrigins[0];
     }
     headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, OPTIONS';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+    headers['Access-Control-Allow-Headers'] =
+      'Content-Type, Authorization, X-Device-Fingerprint, X-Device-Label';
   }
   return headers;
 }
@@ -172,7 +349,6 @@ function verifyPassword(plain, stored) {
   const cleanPlain = String(plain).trim();
   const cleanStored = String(stored).trim();
 
-  // Modern format shared with Web Crypto client: pbkdf2$<iterations>$<saltHex>$<hashHex>
   if (cleanStored.startsWith('pbkdf2$')) {
     const parts = cleanStored.split('$');
     if (parts.length !== 4) return false;
@@ -190,7 +366,6 @@ function verifyPassword(plain, stored) {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
-  // Legacy server SHA-512 migration format: <saltHex>:<hashHex>
   if (cleanStored.includes(':')) {
     const [salt, originalHash] = cleanStored.split(':');
     const candidate = crypto.pbkdf2Sync(cleanPlain, salt, 100_000, 64, 'sha512').toString('hex');
@@ -212,11 +387,12 @@ function validateStrongPassword(password) {
   return null;
 }
 
-function signSessionToken(user) {
+function signSessionToken(user, deviceFingerprint = null) {
   const now = Date.now();
   const payload = {
     sub: user.id,
     roleId: user.roleId,
+    fp: deviceFingerprint || undefined,
     jti: crypto.randomBytes(16).toString('hex'),
     iat: now,
     exp: now + SESSION_TTL_MS,
@@ -260,11 +436,23 @@ function readDb() {
   }
 }
 
+function getDbData(db) {
+  if (!db || typeof db !== 'object') return null;
+  return 'data' in db && db.data && typeof db.data === 'object' ? db.data : db;
+}
+
 function getStaffList(db) {
-  if (!db) return [];
-  if (Array.isArray(db?.data?.staff)) return db.data.staff;
-  if (Array.isArray(db?.staff)) return db.staff;
-  return [];
+  const data = getDbData(db);
+  return Array.isArray(data?.staff) ? data.staff : [];
+}
+
+function userHasPermission(db, user, perm) {
+  if (!user) return true; // Machine API token
+  if (user.roleId === 'role-boss') return true;
+  const data = getDbData(db);
+  const roles = Array.isArray(data?.roles) ? data.roles : [];
+  const role = roles.find((r) => r.id === user.roleId);
+  return Boolean(role && Array.isArray(role.permissions) && role.permissions.includes(perm));
 }
 
 function sanitizeStaffForStorage(incomingStaff, existingStaff) {
@@ -285,7 +473,7 @@ function sanitizeStaffForStorage(incomingStaff, existingStaff) {
     }
 
     const sanitized = { ...member };
-    delete sanitized.pin; // Never persist plaintext passwords on disk
+    delete sanitized.pin;
     if (resolvedHash) {
       sanitized.passwordHash = resolvedHash;
     }
@@ -293,11 +481,12 @@ function sanitizeStaffForStorage(incomingStaff, existingStaff) {
   });
 }
 
-function sanitizeStateForClient(db) {
+// Shield secret costs & boss profits from unauthorized users on GET /api/state
+function sanitizeStateForClient(db, canViewCostProfit = true) {
   if (!db || typeof db !== 'object') return db;
-  const stripStaff = (list) =>
-    Array.isArray(list)
-      ? list.map((member) => {
+  const sanitizeInner = (inner) => {
+    const cleanStaff = Array.isArray(inner.staff)
+      ? inner.staff.map((member) => {
           const clean = { ...member, hasPassword: Boolean(member.passwordHash) };
           delete clean.passwordHash;
           delete clean.pin;
@@ -305,46 +494,160 @@ function sanitizeStateForClient(db) {
         })
       : [];
 
-  if ('data' in db && db.data && typeof db.data === 'object') {
+    const cleanVehicles = Array.isArray(inner.vehicles)
+      ? inner.vehicles.map((v) => (canViewCostProfit ? v : { ...v, buyingPriceTzs: 0 }))
+      : [];
+
+    const cleanSales = Array.isArray(inner.sales)
+      ? inner.sales.map((s) => {
+          if (canViewCostProfit) return s;
+          const copy = { ...s };
+          delete copy.bossProfitTzs;
+          delete copy.bossProfitNote;
+          return copy;
+        })
+      : [];
+
+    const cleanDeals = Array.isArray(inner.dealFiles)
+      ? inner.dealFiles.map((d) => {
+          if (canViewCostProfit) return d;
+          const copy = { ...d };
+          delete copy.bossProfitTzs;
+          delete copy.bossProfitNote;
+          return copy;
+        })
+      : [];
+
     return {
-      ...db,
-      data: {
-        ...db.data,
-        currentUserId: null,
-        staff: stripStaff(db.data.staff),
-      },
+      ...inner,
+      currentUserId: null,
+      staff: cleanStaff,
+      vehicles: cleanVehicles,
+      sales: cleanSales,
+      dealFiles: cleanDeals,
     };
-  }
-  return {
-    ...db,
-    currentUserId: null,
-    staff: stripStaff(db.staff),
   };
+
+  if ('data' in db && db.data && typeof db.data === 'object') {
+    return { ...db, data: sanitizeInner(db.data) };
+  }
+  return sanitizeInner(db);
 }
 
-function writeDb(payload) {
+// Preserve secret costs, boss profits, roles, offices, & staff privileges on PUT /api/state
+function preserveShieldedFields(incomingInner, existingInner, permissions) {
+  if (!existingInner) return incomingInner;
+  const {
+    canViewCostProfit = true,
+    canManageStaff = true,
+    canManageOfficeSettings = true,
+    callerUserId = null,
+  } = permissions || {};
+
+  let next = { ...incomingInner };
+
+  if (!canViewCostProfit) {
+    const existingVehById = new Map(
+      (Array.isArray(existingInner.vehicles) ? existingInner.vehicles : []).map((v) => [v.id, v])
+    );
+    const existingSaleById = new Map(
+      (Array.isArray(existingInner.sales) ? existingInner.sales : []).map((s) => [s.id, s])
+    );
+    const existingDealById = new Map(
+      (Array.isArray(existingInner.dealFiles) ? existingInner.dealFiles : []).map((d) => [d.id, d])
+    );
+
+    next = {
+      ...next,
+      vehicles: Array.isArray(next.vehicles)
+        ? next.vehicles.map((v) => {
+            const prev = existingVehById.get(v.id);
+            return prev ? { ...v, buyingPriceTzs: prev.buyingPriceTzs } : v;
+          })
+        : next.vehicles,
+      sales: Array.isArray(next.sales)
+        ? next.sales.map((s) => {
+            const prev = existingSaleById.get(s.id);
+            return prev
+              ? {
+                  ...s,
+                  bossProfitTzs: prev.bossProfitTzs,
+                  bossProfitNote: prev.bossProfitNote,
+                  bossProfitUpdatedAt: prev.bossProfitUpdatedAt,
+                }
+              : s;
+          })
+        : next.sales,
+      dealFiles: Array.isArray(next.dealFiles)
+        ? next.dealFiles.map((d) => {
+            const prev = existingDealById.get(d.id);
+            return prev
+              ? {
+                  ...d,
+                  bossProfitTzs: prev.bossProfitTzs,
+                  bossProfitNote: prev.bossProfitNote,
+                }
+              : d;
+          })
+        : next.dealFiles,
+    };
+  }
+
+  // Prevent privilege escalation: non-admins cannot alter role permissions or office geofences
+  if (!canManageOfficeSettings) {
+    if (Array.isArray(existingInner.roles)) {
+      next.roles = existingInner.roles;
+    }
+    if (Array.isArray(existingInner.offices)) {
+      next.offices = existingInner.offices;
+    }
+  }
+
+  // Prevent staff tampering: non-admins cannot add/remove staff or promote their own role/status
+  if (!canManageStaff && Array.isArray(existingInner.staff)) {
+    const incomingStaffById = new Map(
+      (Array.isArray(next.staff) ? next.staff : []).map((s) => [s.id, s])
+    );
+    next.staff = existingInner.staff.map((prevMember) => {
+      const candidate = incomingStaffById.get(prevMember.id);
+      if (!candidate) return prevMember;
+      // Allow a staff member to update ONLY their own password hash if they changed their password
+      if (callerUserId && prevMember.id === callerUserId && typeof candidate.passwordHash === 'string' && candidate.passwordHash.startsWith('pbkdf2$')) {
+        return { ...prevMember, passwordHash: candidate.passwordHash };
+      }
+      return prevMember;
+    });
+  }
+
+  return next;
+}
+
+function writeDb(payload, permissions = { canViewCostProfit: true, canManageStaff: true, canManageOfficeSettings: true, callerUserId: null }) {
   const existing = readDb();
   const prevRev = typeof existing?.revision === 'number' ? existing.revision : 0;
+  const existingInner = getDbData(existing);
   const existingStaff = getStaffList(existing);
   const isEnvelope = payload && typeof payload === 'object' && 'data' in payload && payload.data;
+  const rawInner = isEnvelope ? payload.data : payload;
+  const shieldedInner = preserveShieldedFields(rawInner, existingInner, permissions);
+
+  const nextInner = {
+    ...shieldedInner,
+    currentUserId: null,
+    staff: sanitizeStaffForStorage(shieldedInner.staff, existingStaff),
+  };
 
   const secured = isEnvelope
     ? {
         ...payload,
         revision: prevRev + 1,
         savedAt: new Date().toISOString(),
-        data: {
-          ...payload.data,
-          currentUserId: null,
-          staff: sanitizeStaffForStorage(payload.data.staff, existingStaff),
-        },
+        data: nextInner,
       }
     : {
-        ...payload,
+        ...nextInner,
         revision: prevRev + 1,
         savedAt: new Date().toISOString(),
-        currentUserId: null,
-        staff: sanitizeStaffForStorage(payload.staff, existingStaff),
       };
 
   const tmpFile = `${STATE_FILE}.tmp`;
@@ -360,7 +663,6 @@ function authenticateRequest(req) {
   }
   const token = auth.slice('Bearer '.length).trim();
 
-  // 1. Optional machine-to-machine API token (when configured via env)
   if (API_TOKEN) {
     const a = Buffer.from(token, 'utf8');
     const b = Buffer.from(API_TOKEN, 'utf8');
@@ -369,10 +671,44 @@ function authenticateRequest(req) {
     }
   }
 
-  // 2. Signed staff session token
   const session = verifySessionToken(token);
   if (!session) {
     return { ok: false, status: 401, error: 'Invalid or expired session token. Please sign in again.' };
+  }
+
+  // Mobile-safe device fingerprint binding: blocks stolen session tokens replayed from another device or stripped of fingerprint header
+  const reqFp = getDeviceFingerprintHeader(req);
+  if (session.fp) {
+    if (!reqFp) {
+      if (session.jti) revokedSessionJtis.add(session.jti);
+      appendSecurityAudit('TOKEN_FINGERPRINT_MISSING', {
+        userId: session.sub,
+        ip: getClientIp(req),
+        device: getDeviceLabelHeader(req),
+      });
+      logServer('WARN', 'Auth', `Revoked token missing required device fingerprint for ${session.sub}`);
+      return {
+        ok: false,
+        status: 401,
+        error: 'Session rejected because device identity is missing. Please sign in again.',
+      };
+    }
+    const a = Buffer.from(session.fp, 'utf8');
+    const b = Buffer.from(reqFp, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      if (session.jti) revokedSessionJtis.add(session.jti);
+      appendSecurityAudit('TOKEN_FINGERPRINT_MISMATCH', {
+        userId: session.sub,
+        ip: getClientIp(req),
+        device: getDeviceLabelHeader(req),
+      });
+      logServer('WARN', 'Auth', `Revoked token due to device fingerprint mismatch for ${session.sub}`);
+      return {
+        ok: false,
+        status: 401,
+        error: 'Session rejected because device identity changed. Please sign in again.',
+      };
+    }
   }
 
   const db = readDb();
@@ -384,7 +720,7 @@ function authenticateRequest(req) {
   if (user.status === 'Revoked') {
     return { ok: false, status: 403, error: 'Your access has been revoked by Management.' };
   }
-  return { ok: true, mode: 'session', user, session };
+  return { ok: true, mode: 'session', user, session, db };
 }
 
 function sendJson(req, res, status, data, extraHeaders = {}) {
@@ -425,13 +761,13 @@ function serveStaticFile(req, res, filePath, urlPath, method = 'GET') {
   }
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let bytes = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       bytes += chunk.length;
-      if (bytes > MAX_BODY_BYTES) {
+      if (bytes > maxBytes) {
         reject(new Error('PAYLOAD_TOO_LARGE'));
         req.destroy();
         return;
@@ -454,7 +790,43 @@ const server = http.createServer(async (req, res) => {
   try {
     const parsedUrl = new URL(req.url || '/', 'http://localhost');
     const pathname = parsedUrl.pathname;
+    const lowerPath = pathname.toLowerCase();
     const clientIp = getClientIp(req);
+    const userAgent = String(req.headers['user-agent'] || '');
+
+    // 1. Check active scanner IP ban
+    const banStatus = checkKeysLocked([`ban:${clientIp}`]);
+    if (banStatus.locked) {
+      sendJson(
+        req,
+        res,
+        403,
+        { ok: false, error: 'Access denied.' },
+        { 'Retry-After': String(banStatus.retryAfterSec) }
+      );
+      return;
+    }
+
+    // 2. Exploit & vulnerability scanner trap
+    if (PROBE_PATH_PREFIXES.some((prefix) => lowerPath === prefix || lowerPath.startsWith(prefix))) {
+      const hits = (scannerProbeHits.get(clientIp) || 0) + 1;
+      scannerProbeHits.set(clientIp, hits);
+      appendSecurityAudit('SCANNER_PROBE_BLOCKED', { ip: clientIp, path: pathname, hits });
+      if (hits >= 3) {
+        forceLockKeys([`ban:${clientIp}`], SCANNER_BAN_MS);
+        appendSecurityAudit('SCANNER_IP_BANNED', { ip: clientIp, durationMinutes: 60 });
+      }
+      res.writeHead(404, { ...buildSecurityHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+      return;
+    }
+
+    // 3. Block known automated offensive scanner User-Agents on API endpoints
+    if (pathname.startsWith('/api/') && SCANNER_UA_REGEX.test(userAgent)) {
+      appendSecurityAudit('MALICIOUS_UA_BLOCKED', { ip: clientIp, ua: userAgent.slice(0, 120) });
+      sendJson(req, res, 403, { ok: false, error: 'Forbidden.' });
+      return;
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, buildSecurityHeaders(req));
@@ -473,6 +845,28 @@ const server = http.createServer(async (req, res) => {
           { 'Retry-After': String(rate.retryAfterSec) }
         );
         return;
+      }
+
+      // CSRF Origin & Content-Type defense on state-mutating API endpoints
+      if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
+        if (!isOriginAllowed(req)) {
+          appendSecurityAudit('CSRF_ORIGIN_BLOCKED', {
+            ip: clientIp,
+            origin: req.headers.origin,
+            path: pathname,
+          });
+          sendJson(req, res, 403, { ok: false, error: 'Cross-origin request rejected.' });
+          return;
+        }
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        const needsJsonBody =
+          pathname === '/api/auth/login' ||
+          pathname === '/api/auth/setup' ||
+          pathname === '/api/state';
+        if (needsJsonBody && !ct.includes('application/json')) {
+          sendJson(req, res, 415, { ok: false, error: 'Content-Type must be application/json.' });
+          return;
+        }
       }
     }
 
@@ -498,7 +892,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // One-time Initial Director & Workspace Bootstrap (only succeeds when DB has 0 staff)
+    // One-time Initial Director & Workspace Bootstrap
     if (pathname === '/api/auth/setup' && req.method === 'POST') {
       const existingDb = readDb();
       if (getStaffList(existingDb).length > 0) {
@@ -531,8 +925,13 @@ const server = http.createServer(async (req, res) => {
         }
         const saved = writeDb({ data: statePayload });
         const savedDirector = getStaffList(saved)[0];
-        const { token, expiresAt } = signSessionToken(savedDirector);
-        logServer('INFO', 'Setup', `Initialized workspace with primary Director ${savedDirector.email}`);
+        const reqFp = getDeviceFingerprintHeader(req);
+        const { token, expiresAt } = signSessionToken(savedDirector, reqFp);
+        appendSecurityAudit('WORKSPACE_INITIALIZED', {
+          directorId: savedDirector.id,
+          ip: clientIp,
+          device: getDeviceLabelHeader(req),
+        });
         sendJson(req, res, 201, {
           ok: true,
           token,
@@ -549,25 +948,45 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/auth/login' && req.method === 'POST') {
-      const ipLock = checkLoginLockout(`ip:${clientIp}`);
-      if (ipLock.locked) {
+      const reqFp = getDeviceFingerprintHeader(req);
+      const preKeys = [`ip:${clientIp}`, reqFp ? `fp:${reqFp}` : null];
+      const preLock = checkKeysLocked(preKeys);
+      if (preLock.locked) {
         sendJson(
           req,
           res,
           429,
           {
             ok: false,
-            error: `Too many failed login attempts. Try again in ${Math.ceil(ipLock.retryAfterSec / 60)} minute(s).`,
+            retryAfterSeconds: preLock.retryAfterSec,
+            error: `System locked after 4 incorrect password attempts. Try again in ${Math.ceil(preLock.retryAfterSec / 60)} minute(s).`,
           },
-          { 'Retry-After': String(ipLock.retryAfterSec) }
+          { 'Retry-After': String(preLock.retryAfterSec) }
         );
         return;
       }
 
       try {
-        const { identifier, password } = await readJsonBody(req);
+        const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+        const { identifier, password, website } = body || {};
+
+        // Honeypot trap catches automated bots filling hidden fields
+        if (typeof website === 'string' && website.trim().length > 0) {
+          const sec = forceLockKeys(preKeys, LOGIN_LOCKOUT_MS);
+          appendSecurityAudit('BOT_HONEYPOT_LOCKED', { ip: clientIp, fp: reqFp });
+          sendJson(
+            req,
+            res,
+            403,
+            { ok: false, retryAfterSeconds: sec, error: 'Access denied.' },
+            { 'Retry-After': String(sec) }
+          );
+          return;
+        }
+
         const norm = String(identifier || '').trim().toLowerCase();
-        const acctLock = checkLoginLockout(`acct:${norm}`);
+        const lockKeys = [...preKeys, norm ? `acct:${norm}` : null];
+        const acctLock = checkKeysLocked(lockKeys);
         if (acctLock.locked) {
           sendJson(
             req,
@@ -575,7 +994,8 @@ const server = http.createServer(async (req, res) => {
             429,
             {
               ok: false,
-              error: `Account temporarily locked after repeated failed attempts. Try again in ${Math.ceil(acctLock.retryAfterSec / 60)} minute(s).`,
+              retryAfterSeconds: acctLock.retryAfterSec,
+              error: `System locked after 4 incorrect password attempts. Try again in ${Math.ceil(acctLock.retryAfterSec / 60)} minute(s).`,
             },
             { 'Retry-After': String(acctLock.retryAfterSec) }
           );
@@ -602,17 +1022,37 @@ const server = http.createServer(async (req, res) => {
         );
 
         if (!user || !verifyPassword(password, user.passwordHash)) {
-          recordLoginFailure(`ip:${clientIp}`);
-          if (norm) recordLoginFailure(`acct:${norm}`);
-          logServer('WARN', 'Auth', `Failed login attempt for "${norm || 'empty'}" from ${clientIp}`);
+          const fail = recordLoginFailures(lockKeys);
+          appendSecurityAudit(fail.lockedNow ? 'LOGIN_LOCKED_4_FAILURES' : 'LOGIN_FAILED', {
+            identifier: norm || 'empty',
+            ip: clientIp,
+            fp: reqFp,
+            device: getDeviceLabelHeader(req),
+            remaining: fail.remainingAttempts,
+          });
+          if (fail.lockedNow) {
+            sendJson(
+              req,
+              res,
+              429,
+              {
+                ok: false,
+                retryAfterSeconds: fail.retryAfterSec,
+                error: `System locked after 4 incorrect password attempts. Try again in ${Math.ceil(fail.retryAfterSec / 60)} minute(s).`,
+              },
+              { 'Retry-After': String(fail.retryAfterSec) }
+            );
+            return;
+          }
           sendJson(req, res, 401, {
             ok: false,
-            error: 'Invalid username or password.',
+            error: `Invalid username or password. (${fail.remainingAttempts} attempt(s) left before lock)`,
           });
           return;
         }
 
         if (user.status === 'Revoked') {
+          appendSecurityAudit('REVOKED_LOGIN_BLOCKED', { userId: user.id, ip: clientIp });
           sendJson(req, res, 403, {
             ok: false,
             error: 'Your access has been revoked by Management.',
@@ -620,10 +1060,14 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        clearLoginFailures(`ip:${clientIp}`);
-        if (norm) clearLoginFailures(`acct:${norm}`);
-
-        const { token, expiresAt } = signSessionToken(user);
+        clearLoginFailures(lockKeys);
+        const { token, expiresAt } = signSessionToken(user, reqFp);
+        appendSecurityAudit('LOGIN_SUCCESS', {
+          userId: user.id,
+          roleId: user.roleId,
+          ip: clientIp,
+          device: getDeviceLabelHeader(req),
+        });
         sendJson(req, res, 200, {
           ok: true,
           token,
@@ -632,6 +1076,10 @@ const server = http.createServer(async (req, res) => {
           roleId: user.roleId,
         });
       } catch (err) {
+        if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+          sendJson(req, res, 413, { ok: false, error: 'Login payload too large.' });
+          return;
+        }
         logServer('WARN', 'Auth', 'Malformed login payload', err);
         sendJson(req, res, 400, { ok: false, error: 'Invalid login payload.' });
       }
@@ -642,6 +1090,7 @@ const server = http.createServer(async (req, res) => {
       const auth = authenticateRequest(req);
       if (auth.ok && auth.session?.jti) {
         revokedSessionJtis.add(auth.session.jti);
+        appendSecurityAudit('LOGOUT', { userId: auth.user?.id, ip: clientIp });
       }
       sendJson(req, res, 200, { ok: true });
       return;
@@ -653,8 +1102,9 @@ const server = http.createServer(async (req, res) => {
         sendJson(req, res, auth.status, { ok: false, error: auth.error });
         return;
       }
-      const db = readDb();
-      const sanitized = sanitizeStateForClient(db);
+      const db = auth.db || readDb();
+      const canSeeCost = userHasPermission(db, auth.user, 'view_cost_profit');
+      const sanitized = sanitizeStateForClient(db, canSeeCost);
       sendJson(req, res, 200, { ok: true, state: sanitized, data: sanitized });
       return;
     }
@@ -675,7 +1125,7 @@ const server = http.createServer(async (req, res) => {
           });
           return;
         }
-        const existing = readDb();
+        const existing = auth.db || readDb();
         if (
           typeof parsed.expectedRevision === 'number' &&
           typeof existing?.revision === 'number' &&
@@ -688,7 +1138,13 @@ const server = http.createServer(async (req, res) => {
           });
           return;
         }
-        const saved = writeDb(parsed);
+        const permissions = {
+          canViewCostProfit: userHasPermission(existing, auth.user, 'view_cost_profit'),
+          canManageStaff: userHasPermission(existing, auth.user, 'manage_staff_access'),
+          canManageOfficeSettings: userHasPermission(existing, auth.user, 'manage_office_settings'),
+          callerUserId: auth.user?.id || null,
+        };
+        const saved = writeDb(parsed, permissions);
         sendJson(req, res, 200, { ok: true, revision: saved.revision, savedAt: saved.savedAt });
       } catch (err) {
         if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
@@ -714,7 +1170,7 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
-      const db = readDb();
+      const db = auth.db || readDb();
       if (!db) {
         sendJson(req, res, 404, { ok: false, error: 'No database state to back up.' });
         return;
@@ -722,6 +1178,10 @@ const server = http.createServer(async (req, res) => {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const backupPath = path.join(BACKUP_DIR, `bingwa-backup-${stamp}.json`);
       fs.writeFileSync(backupPath, JSON.stringify(db, null, 2), 'utf8');
+      appendSecurityAudit('SERVER_BACKUP_CREATED', {
+        userId: auth.user?.id || 'api_token',
+        backupFile: path.basename(backupPath),
+      });
       sendJson(req, res, 200, { ok: true, backupFile: path.basename(backupPath) });
       return;
     }
@@ -788,6 +1248,6 @@ server.listen(PORT, HOST, () => {
     'Server',
     `Bingwa Magari Used server running at http://${HOST}:${PORT} (dist: ${
       fs.existsSync(DIST_DIR) ? 'ready' : 'not built'
-    }, auth: strict HMAC + PBKDF2)`
+    }, auth: strict HMAC + PBKDF2 + FP binding)`
   );
 });

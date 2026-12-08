@@ -1,8 +1,8 @@
 const PBKDF2_ITERATIONS = 100_000;
 const HASH_PREFIX = 'pbkdf2';
 const THROTTLE_STORAGE_KEY = 'bingwa_auth_throttle_v1';
-const MAX_FAILED_ATTEMPTS = 5;
-const LOCKOUT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+export const MAX_LOGIN_ATTEMPTS = 4;
+const LOCKOUT_WINDOW_MS = 30 * 60 * 1000; // 30-minute lockout after 4 failed attempts
 
 const WEAK_PASSWORDS = new Set([
   '1111',
@@ -202,50 +202,118 @@ function writeThrottleMap(map: Record<string, ThrottleRecord>): void {
   }
 }
 
-export function checkLoginRateLimit(identifier: string): {
+export function checkLoginRateLimit(
+  identifier: string,
+  deviceFingerprint?: string
+): {
   allowed: boolean;
+  retryAfterSeconds: number;
   retryAfterMinutes?: number;
 } {
-  const key = identifier.trim().toLowerCase() || '__global__';
-  const map = readThrottleMap();
-  const entry = map[key];
-  if (!entry) return { allowed: true };
-  const now = Date.now();
-  if (entry.lockedUntil && now < entry.lockedUntil) {
-    const mins = Math.max(1, Math.ceil((entry.lockedUntil - now) / 60_000));
-    return { allowed: false, retryAfterMinutes: mins };
+  const keys = [identifier.trim().toLowerCase() || '__global__'];
+  if (deviceFingerprint) {
+    keys.push(`device:${deviceFingerprint}`);
   }
-  return { allowed: true };
+  const map = readThrottleMap();
+  const now = Date.now();
+  let maxRemainingMs = 0;
+
+  for (const key of keys) {
+    const entry = map[key];
+    if (entry?.lockedUntil && now < entry.lockedUntil) {
+      maxRemainingMs = Math.max(maxRemainingMs, entry.lockedUntil - now);
+    }
+  }
+
+  if (maxRemainingMs > 0) {
+    const retryAfterSeconds = Math.max(1, Math.ceil(maxRemainingMs / 1000));
+    return {
+      allowed: false,
+      retryAfterSeconds,
+      retryAfterMinutes: Math.max(1, Math.ceil(retryAfterSeconds / 60)),
+    };
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
 }
 
-export function recordFailedLoginAttempt(identifier: string): {
+export function forceDeviceLockout(
+  deviceFingerprint: string,
+  identifier?: string,
+  durationSeconds?: number
+): number {
+  const now = Date.now();
+  const durationMs =
+    typeof durationSeconds === 'number' && durationSeconds > 0
+      ? durationSeconds * 1000
+      : LOCKOUT_WINDOW_MS;
+  const lockedUntil = now + durationMs;
+  const map = readThrottleMap();
+  map[`device:${deviceFingerprint}`] = { attempts: [now, now, now, now], lockedUntil };
+  if (identifier && identifier.trim()) {
+    map[identifier.trim().toLowerCase()] = { attempts: [now, now, now, now], lockedUntil };
+  }
+  writeThrottleMap(map);
+  return Math.ceil(durationMs / 1000);
+}
+
+export function recordFailedLoginAttempt(
+  identifier: string,
+  deviceFingerprint?: string
+): {
   remainingAttempts: number;
+  lockedSeconds?: number;
   lockedMinutes?: number;
 } {
-  const key = identifier.trim().toLowerCase() || '__global__';
+  const keys = [identifier.trim().toLowerCase() || '__global__'];
+  if (deviceFingerprint) {
+    keys.push(`device:${deviceFingerprint}`);
+  }
   const now = Date.now();
   const map = readThrottleMap();
-  const current = map[key] || { attempts: [] };
-  const recent = current.attempts.filter((ts) => now - ts < LOCKOUT_WINDOW_MS);
-  recent.push(now);
+  let minRemaining = MAX_LOGIN_ATTEMPTS;
+  let locked = false;
 
-  if (recent.length >= MAX_FAILED_ATTEMPTS) {
-    const lockedUntil = now + LOCKOUT_WINDOW_MS;
-    map[key] = { attempts: recent, lockedUntil };
-    writeThrottleMap(map);
-    return { remainingAttempts: 0, lockedMinutes: Math.ceil(LOCKOUT_WINDOW_MS / 60_000) };
+  for (const key of keys) {
+    const current = map[key] || { attempts: [] };
+    const recent = current.attempts.filter((ts) => now - ts < LOCKOUT_WINDOW_MS);
+    recent.push(now);
+
+    if (recent.length >= MAX_LOGIN_ATTEMPTS) {
+      map[key] = { attempts: recent, lockedUntil: now + LOCKOUT_WINDOW_MS };
+      locked = true;
+      minRemaining = 0;
+    } else {
+      map[key] = { attempts: recent };
+      minRemaining = Math.min(minRemaining, MAX_LOGIN_ATTEMPTS - recent.length);
+    }
   }
 
-  map[key] = { attempts: recent };
   writeThrottleMap(map);
-  return { remainingAttempts: MAX_FAILED_ATTEMPTS - recent.length };
+
+  if (locked) {
+    return {
+      remainingAttempts: 0,
+      lockedSeconds: Math.ceil(LOCKOUT_WINDOW_MS / 1000),
+      lockedMinutes: Math.ceil(LOCKOUT_WINDOW_MS / 60_000),
+    };
+  }
+
+  return { remainingAttempts: minRemaining };
 }
 
-export function clearFailedLoginAttempts(identifier: string): void {
-  const key = identifier.trim().toLowerCase() || '__global__';
+export function clearFailedLoginAttempts(
+  identifier: string,
+  deviceFingerprint?: string
+): void {
   const map = readThrottleMap();
-  if (key in map) {
-    delete map[key];
-    writeThrottleMap(map);
+  const keys = [identifier.trim().toLowerCase() || '__global__'];
+  if (deviceFingerprint) keys.push(`device:${deviceFingerprint}`);
+  let changed = false;
+  for (const key of keys) {
+    if (key in map) {
+      delete map[key];
+      changed = true;
+    }
   }
+  if (changed) writeThrottleMap(map);
 }

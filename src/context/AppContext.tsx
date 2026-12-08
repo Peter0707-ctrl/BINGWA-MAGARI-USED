@@ -20,10 +20,12 @@ import {
   pruneOrphanVaultDocuments,
   type ExportedVaultDocument,
 } from '../utils/documentStorage';
+import { getDeviceFingerprint, getDeviceSummaryLabel } from '../utils/fingerprint';
 import { logError, logWarn } from '../utils/logger';
 import {
   checkLoginRateLimit,
   clearFailedLoginAttempts,
+  forceDeviceLockout,
   generateStrongPassword,
   hashPassword,
   recordFailedLoginAttempt,
@@ -455,8 +457,9 @@ interface AppContextValue {
   }) => Promise<{ ok: boolean; message?: string }>;
   loginWithCredentials: (
     identifier: string,
-    password: string
-  ) => Promise<{ ok: boolean; reason?: string }>;
+    password: string,
+    meta?: { honeypot?: string }
+  ) => Promise<{ ok: boolean; reason?: string; lockedSeconds?: number }>;
   changeOwnPassword: (
     currentPassword: string,
     newPassword: string
@@ -1499,13 +1502,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const loginWithCredentials = useCallback(
-    async (identifier: string, password: string) => {
+    async (identifier: string, password: string, meta?: { honeypot?: string }) => {
       const normalized = identifier.trim().toLowerCase();
-      const rateCheck = checkLoginRateLimit(normalized);
+      const fingerprint = await getDeviceFingerprint();
+
+      // Invisible honeypot triggered by automated bot
+      if (meta?.honeypot && meta.honeypot.trim().length > 0) {
+        const lockedSeconds = forceDeviceLockout(fingerprint, normalized);
+        logWarn('Auth', `Bot honeypot triggered from ${getDeviceSummaryLabel()}`);
+        return {
+          ok: false,
+          reason: 'Access temporarily locked.',
+          lockedSeconds,
+        };
+      }
+
+      const rateCheck = checkLoginRateLimit(normalized, fingerprint);
       if (!rateCheck.allowed) {
         return {
           ok: false,
-          reason: `Too many failed attempts. Account temporarily locked for ${rateCheck.retryAfterMinutes} minute(s).`,
+          reason: `System locked after 4 incorrect password attempts. Try again in ${rateCheck.retryAfterMinutes} minute(s).`,
+          lockedSeconds: rateCheck.retryAfterSeconds,
         };
       }
 
@@ -1514,16 +1531,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ok?: boolean;
         token?: string;
         userId?: string;
+        retryAfterSeconds?: number;
       }>('', '/api/auth/login', {
         method: 'POST',
         token: null,
-        body: { identifier: identifier.trim(), password: password.trim() },
+        body: {
+          identifier: identifier.trim(),
+          password: password.trim(),
+          website: meta?.honeypot || '',
+        },
         timeoutMs: 6000,
       });
 
       if (serverAuth.ok && serverAuth.data?.token && serverAuth.data?.userId) {
         setStoredServerToken(serverAuth.data.token);
-        clearFailedLoginAttempts(normalized);
+        clearFailedLoginAttempts(normalized, fingerprint);
         const stateRes = await apiRequest<{
           state?:
             | {
@@ -1555,7 +1577,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             const role = nextState.roles.find((r) => r.id === signedInUser?.roleId);
             notify({
               title: `Welcome, ${signedInUser?.fullName || 'Staff'}`,
-              message: `Signed in securely as ${role?.name || 'Staff'}.`,
+              message: `Signed in as ${role?.name || 'Staff'}.`,
               tone: 'success',
               recordInHistory: false,
             });
@@ -1563,16 +1585,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
         }
       } else if (serverAuth.status === 401 || serverAuth.status === 403 || serverAuth.status === 429) {
+        let lockedSeconds = serverAuth.data?.retryAfterSeconds;
         if (serverAuth.status === 401) {
-          recordFailedLoginAttempt(normalized);
+          const fail = recordFailedLoginAttempt(normalized, fingerprint);
+          lockedSeconds = fail.lockedSeconds;
+        } else if (serverAuth.status === 429) {
+          lockedSeconds = forceDeviceLockout(fingerprint, normalized, lockedSeconds);
         }
         return {
           ok: false,
           reason: serverAuth.error || 'Invalid username or password.',
+          lockedSeconds,
         };
       }
 
-      // 2. Local encrypted verification (offline / local-first PWA mode)
+      // 2. Local verification (offline / local-first PWA mode)
       const compactPhone = identifier.replace(/\s+/g, '');
       const found = state.staff.find(
         (s) =>
@@ -1583,12 +1610,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       );
 
       if (!found) {
-        const failInfo = recordFailedLoginAttempt(normalized);
+        const failInfo = recordFailedLoginAttempt(normalized, fingerprint);
         return {
           ok: false,
           reason: failInfo.lockedMinutes
-            ? `Too many failed attempts. Try again in ${failInfo.lockedMinutes} minute(s).`
-            : 'Invalid username or password.',
+            ? `System locked after 4 incorrect attempts. Try again in ${failInfo.lockedMinutes} minute(s).`
+            : `Invalid username or password. (${failInfo.remainingAttempts} attempt(s) left before lock)`,
+          lockedSeconds: failInfo.lockedSeconds,
         };
       }
 
@@ -1603,17 +1631,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         const check = await verifyPassword(password, found.passwordHash, found.pin);
         if (!check.valid) {
-          const failInfo = recordFailedLoginAttempt(normalized);
-          logWarn('Auth', `Failed login attempt for ${found.email}`);
+          const failInfo = recordFailedLoginAttempt(normalized, fingerprint);
+          logWarn('Auth', `Failed login attempt for ${found.email} on ${getDeviceSummaryLabel()}`);
+          if (failInfo.lockedSeconds) {
+            const lockLog = appendActivity(
+              found.id,
+              found.officeId,
+              'Access',
+              `Account locked after 4 failed login attempts`,
+              `Device: ${getDeviceSummaryLabel()}`
+            );
+            setState((prev) => ({
+              ...prev,
+              activityLogs: [lockLog, ...prev.activityLogs],
+            }));
+          }
           return {
             ok: false,
             reason: failInfo.lockedMinutes
-              ? `Too many failed attempts. Account temporarily locked for ${failInfo.lockedMinutes} minute(s).`
-              : `Invalid username or password. (${failInfo.remainingAttempts} attempt(s) remaining)`,
+              ? `System locked after 4 incorrect password attempts. Try again in ${failInfo.lockedMinutes} minute(s).`
+              : `Invalid username or password. (${failInfo.remainingAttempts} attempt(s) left before lock)`,
+            lockedSeconds: failInfo.lockedSeconds,
           };
         }
 
-        clearFailedLoginAttempts(normalized);
+        clearFailedLoginAttempts(normalized, fingerprint);
         let upgradedHash = found.passwordHash;
         if (check.needsRehash) {
           upgradedHash = await hashPassword(password.trim());
@@ -1646,11 +1688,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           reason:
             err instanceof Error
               ? err.message
-              : 'Unable to verify credentials. Open this portal over HTTPS or localhost.',
+              : 'Unable to sign in right now. Please try again.',
         };
       }
     },
-    [notify, state.roles, state.staff]
+    [appendActivity, notify, state.roles, state.staff]
   );
 
   const changeOwnPassword = useCallback(

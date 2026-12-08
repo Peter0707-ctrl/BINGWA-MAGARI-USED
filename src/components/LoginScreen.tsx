@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -9,6 +9,8 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useLanguage } from '../context/LanguageContext';
+import { getDeviceFingerprint } from '../utils/fingerprint';
+import { checkLoginRateLimit } from '../utils/security';
 import { AppFooter } from './AppFooter';
 import { LanguageSwitch } from './LanguageSwitch';
 import { TypewriterText } from './TypewriterText';
@@ -24,28 +26,80 @@ function getGreeting(): string {
   return 'Good evening';
 }
 
+function formatCountdown(totalSec: number): string {
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 export function LoginScreen(_props: LoginScreenProps) {
   const { loginWithCredentials, requestPasswordReset } = useApp();
   const { t } = useLanguage();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [honeypot, setHoneypot] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [lockedSeconds, setLockedSeconds] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resetSuccess, setResetSuccess] = useState<string | null>(null);
+  const mountedAtRef = useRef<number>(0);
+
+  // Check if this device is already locked out on mount
+  useEffect(() => {
+    mountedAtRef.current = Date.now();
+    let cancelled = false;
+    void getDeviceFingerprint().then((fp) => {
+      if (cancelled) return;
+      const check = checkLoginRateLimit('', fp);
+      if (!check.allowed && check.retryAfterSeconds > 0) {
+        setLockedSeconds(check.retryAfterSeconds);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Live countdown timer when system is locked after 4 failed attempts
+  useEffect(() => {
+    if (lockedSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setLockedSeconds((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [lockedSeconds]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (lockedSeconds > 0) return;
     setErrorMessage(null);
     setResetSuccess(null);
+
     if (!identifier.trim() || !password.trim()) {
       setErrorMessage('Enter both your username (or email/phone) and password.');
       return;
     }
+
+    // Silent minimum human timing check against scripted instant bot submissions
+    if (mountedAtRef.current > 0 && Date.now() - mountedAtRef.current < 350) {
+      setErrorMessage('Please wait a moment and try signing in again.');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const result = await loginWithCredentials(identifier, password);
+      const result = await loginWithCredentials(identifier, password, { honeypot });
       if (!result.ok) {
+        if (result.lockedSeconds && result.lockedSeconds > 0) {
+          setLockedSeconds(result.lockedSeconds);
+        }
         setErrorMessage(result.reason || 'Invalid username or password.');
         setPassword('');
       }
@@ -68,6 +122,8 @@ export function LoginScreen(_props: LoginScreenProps) {
       setErrorMessage(res.message);
     }
   };
+
+  const isLocked = lockedSeconds > 0;
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex flex-col justify-between p-4 sm:p-6">
@@ -105,7 +161,23 @@ export function LoginScreen(_props: LoginScreenProps) {
             <p className="text-sm text-[#475569] mt-1">{t('login_subtitle')}</p>
           </div>
 
-          {errorMessage && (
+          {isLocked && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl bg-[#FEE2E2] border border-[#FCA5A5] px-4 py-3.5 flex items-start gap-2.5"
+            >
+              <Lock className="w-4 h-4 text-[#991B1B] mt-0.5 shrink-0" />
+              <div className="text-xs text-[#991B1B] leading-relaxed">
+                <p className="font-bold">Sign-In Temporarily Locked</p>
+                <p className="mt-0.5">
+                  Too many incorrect password attempts. Try again in{' '}
+                  <strong className="tabular-nums">{formatCountdown(lockedSeconds)}</strong> or contact IT Support.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {!isLocked && errorMessage && (
             <div
               role="alert"
               className="mb-4 rounded-xl bg-[#FEE2E2] border border-[#FECACA] px-4 py-3 flex items-start gap-2.5"
@@ -126,6 +198,23 @@ export function LoginScreen(_props: LoginScreenProps) {
           )}
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+            {/* Hidden anti-bot honeypot field (never visible to real users) */}
+            <div
+              aria-hidden="true"
+              style={{ position: 'absolute', left: '-9999px', width: 1, height: 1, overflow: 'hidden' }}
+            >
+              <label htmlFor="company-website-field">Website</label>
+              <input
+                id="company-website-field"
+                name="website"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={honeypot}
+                onChange={(e) => setHoneypot(e.target.value)}
+              />
+            </div>
+
             <div>
               <label className="block text-xs font-semibold text-[#334155] mb-1.5">
                 {t('login_identifier')}
@@ -133,10 +222,11 @@ export function LoginScreen(_props: LoginScreenProps) {
               <input
                 type="text"
                 autoComplete="username"
+                disabled={isLocked}
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
                 placeholder="Username, work email, or phone number"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A]"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A] disabled:bg-[#F8FAFC] disabled:opacity-60"
               />
             </div>
 
@@ -158,16 +248,18 @@ export function LoginScreen(_props: LoginScreenProps) {
                 <input
                   type={showPassword ? 'text' : 'password'}
                   autoComplete="current-password"
+                  disabled={isLocked}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your password"
-                  className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A]"
+                  className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A] disabled:bg-[#F8FAFC] disabled:opacity-60"
                 />
                 <button
                   type="button"
+                  disabled={isLocked}
                   onClick={() => setShowPassword((prev) => !prev)}
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-40"
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -176,11 +268,15 @@ export function LoginScreen(_props: LoginScreenProps) {
 
             <button
               type="submit"
-              disabled={submitting}
-              className="w-full py-2.5 px-4 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-60 text-[#052E16] font-semibold text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
+              disabled={submitting || isLocked}
+              className="w-full py-2.5 px-4 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] font-semibold text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
             >
               <Lock className="w-4 h-4" />
-              {submitting ? 'Signing in...' : t('login_submit')}
+              {isLocked
+                ? `Locked (${formatCountdown(lockedSeconds)})`
+                : submitting
+                ? 'Signing in...'
+                : t('login_submit')}
             </button>
           </form>
         </div>

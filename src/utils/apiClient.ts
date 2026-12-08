@@ -1,3 +1,4 @@
+import { getDeviceFingerprint, getDeviceSummaryLabel } from './fingerprint';
 import { logWarn } from './logger';
 
 const AUTH_TOKEN_KEY = 'bingwa_server_auth_token_v1';
@@ -60,7 +61,11 @@ export async function apiRequest<T = unknown>(
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const headers: Record<string, string> = {};
+    const fingerprint = await getDeviceFingerprint();
+    const headers: Record<string, string> = {
+      'X-Device-Fingerprint': fingerprint,
+      'X-Device-Label': getDeviceSummaryLabel(),
+    };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
