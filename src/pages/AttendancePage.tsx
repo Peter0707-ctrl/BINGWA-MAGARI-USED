@@ -1,0 +1,302 @@
+import { useState } from 'react';
+import { Compass, LogOut, Monitor, ShieldCheck } from 'lucide-react';
+import { StatusBadge } from '../components/StatusBadge';
+import { useApp } from '../context/AppContext';
+import { useNotifications } from '../context/NotificationContext';
+import { useLocalTodayIso } from '../hooks/useLocalTodayIso';
+import {
+  calculateDistanceMeters,
+  requestCurrentCoordinates,
+} from '../utils/geofence';
+
+export function AttendancePage() {
+  const {
+    currentUser,
+    currentRole,
+    offices,
+    staff,
+    roles,
+    attendance,
+    recordCheckIn,
+    recordCheckOut,
+    hasPermission,
+  } = useApp();
+  const { notify } = useNotifications();
+
+  const [checkingGps, setCheckingGps] = useState(false);
+
+  const isBoss = currentRole?.id === 'role-boss';
+
+  const today = useLocalTodayIso();
+  const myTodayRecord = attendance.find(
+    (a) => a.staffId === currentUser?.id && a.date === today
+  );
+
+  const todayAllRecords = attendance.filter((a) => a.date === today);
+  const activeStaff = staff.filter((s) => s.status === 'Active' && s.roleId !== 'role-boss');
+
+  const findNearestOffice = (lat: number, lng: number) => {
+    let bestOffice = offices[0];
+    let bestDistance = Infinity;
+    for (const office of offices) {
+      const dist = calculateDistanceMeters(lat, lng, office.lat, office.lng);
+      if (dist < bestDistance) {
+        bestDistance = dist;
+        bestOffice = office;
+      }
+    }
+    return { office: bestOffice, distanceMeters: bestDistance };
+  };
+
+  const handleAutomaticSignIn = async () => {
+    if (offices.length === 0) return;
+    setCheckingGps(true);
+
+    try {
+      const coords = await requestCurrentCoordinates();
+      const { office, distanceMeters } = findNearestOffice(coords.lat, coords.lng);
+      if (!office) return;
+
+      recordCheckIn({
+        officeId: office.id,
+        distanceMeters,
+        verificationMethod: 'GPS Geofence',
+      });
+    } catch (err) {
+      const friendly =
+        err instanceof Error
+          ? err.message
+          : 'Location access is required to verify your office check-in.';
+      notify({
+        title: 'Location Check Paused',
+        message: friendly,
+        tone: 'warning',
+      });
+    } finally {
+      setCheckingGps(false);
+    }
+  };
+
+  const handleAuthorizedPcSignIn = () => {
+    const targetOffice =
+      offices.find((o) => o.id === currentUser?.officeId) || offices[0];
+    if (!targetOffice) return;
+    if (!targetOffice.allowAuthorizedPcTerminal) {
+      notify({
+        title: 'PC Terminal Disabled',
+        message: 'Director has restricted check-in to mobile GPS for this office.',
+        tone: 'warning',
+      });
+      return;
+    }
+    recordCheckIn({
+      officeId: targetOffice.id,
+      distanceMeters: 4,
+      verificationMethod: 'Authorized Office PC',
+    });
+  };
+
+  const defaultOffice =
+    offices.find((o) => o.id === currentUser?.officeId) || offices[0];
+
+  return (
+    <div className="space-y-6">
+      {/* Top: Clean Automatic Sign-In Card (Staff only — Boss monitors staff attendance below) */}
+      {!isBoss && (
+        <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-lg font-bold text-[#0F172A]">
+              Office Attendance Check-In
+            </h1>
+            <p className="text-xs text-[#475569] mt-1">
+              Tap Sign In upon arrival — the system automatically verifies your office location.
+            </p>
+          </div>
+          <StatusBadge variant="green">Location Verified</StatusBadge>
+        </div>
+
+        {myTodayRecord && (
+          <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold text-[#14532D]">
+                Signed In Today at {myTodayRecord.checkInTime}
+              </p>
+              <p className="text-[11px] text-[#166534] mt-0.5">
+                {offices.find((o) => o.id === myTodayRecord.officeId)?.name || 'Office'}
+                {myTodayRecord.checkOutTime
+                  ? ` • Signed out at ${myTodayRecord.checkOutTime}`
+                  : ''}
+              </p>
+            </div>
+            {!myTodayRecord.checkOutTime && (
+              <button
+                type="button"
+                onClick={recordCheckOut}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#86EFAC] hover:bg-[#DCFCE7] text-[#14532D] text-xs font-semibold cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out Shift
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={checkingGps}
+            onClick={handleAutomaticSignIn}
+            className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-60 text-[#052E16] text-sm font-semibold cursor-pointer transition-colors"
+          >
+            <Compass className="w-4 h-4" />
+            {checkingGps ? 'Detecting Office Location...' : 'Sign In Now'}
+          </button>
+
+          {defaultOffice?.allowAuthorizedPcTerminal && (
+            <button
+              type="button"
+              onClick={handleAuthorizedPcSignIn}
+              className="inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white border border-[#E2E8F0] hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-semibold cursor-pointer transition-colors"
+            >
+              <Monitor className="w-4 h-4 text-[#16A34A]" />
+              Office PC Sign In
+            </button>
+          )}
+        </div>
+      </div>
+      )}
+
+      {/* Bottom: Attendance Records Stacked Below */}
+      <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6">
+        {hasPermission('view_all_staff_reports') ? (
+          <>
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div>
+                <h2 className="text-base font-semibold text-[#0F172A]">
+                  Today&apos;s Attendance Register
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  Date: {today} • Showing check-in time &amp; verified distance
+                </p>
+              </div>
+              <ShieldCheck className="w-5 h-5 text-[#16A34A]" />
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B] uppercase">
+                    <th className="py-2.5 pr-3">Employee</th>
+                    <th className="py-2.5 pr-3">Office</th>
+                    <th className="py-2.5 pr-3">Time</th>
+                    <th className="py-2.5 pr-3">Distance</th>
+                    <th className="py-2.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                  {activeStaff.map((member) => {
+                    const role = roles.find((r) => r.id === member.roleId);
+                    const rec = todayAllRecords.find((r) => r.staffId === member.id);
+                    const office = offices.find(
+                      (o) => o.id === (rec?.officeId || member.officeId)
+                    );
+                    return (
+                      <tr key={member.id}>
+                        <td className="py-3 pr-3">
+                          <p className="font-semibold text-[#0F172A]">{member.fullName}</p>
+                          <p className="text-[11px] text-[#64748B]">{role?.department}</p>
+                        </td>
+                        <td className="py-3 pr-3 text-[#475569]">
+                          {office?.name || 'Magomeni Main'}
+                        </td>
+                        <td className="py-3 pr-3 tabular-nums text-[#0F172A]">
+                          {rec ? (
+                            <span>
+                              {rec.checkInTime}
+                              {rec.checkOutTime ? ` – ${rec.checkOutTime}` : ''}
+                            </span>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="py-3 pr-3 tabular-nums text-[#475569]">
+                          {rec ? `${rec.distanceMeters}m` : '—'}
+                        </td>
+                        <td className="py-3">
+                          {rec ? (
+                            <StatusBadge variant={rec.status === 'Late' ? 'amber' : 'green'}>
+                              {rec.status}
+                            </StatusBadge>
+                          ) : member.leaveStatus ? (
+                            <StatusBadge variant="amber">{member.leaveStatus}</StatusBadge>
+                          ) : (
+                            <StatusBadge variant="neutral">Not Checked In</StatusBadge>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div>
+                <h2 className="text-base font-semibold text-[#0F172A]">
+                  My Attendance Records
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  Your personal office check-in history
+                </p>
+              </div>
+              <ShieldCheck className="w-5 h-5 text-[#16A34A]" />
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B] uppercase">
+                    <th className="py-2.5 pr-3">Date</th>
+                    <th className="py-2.5 pr-3">Office</th>
+                    <th className="py-2.5 pr-3">Time</th>
+                    <th className="py-2.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                  {attendance
+                    .filter((a) => a.staffId === currentUser?.id)
+                    .slice(0, 12)
+                    .map((rec) => {
+                      const office = offices.find((o) => o.id === rec.officeId);
+                      return (
+                        <tr key={rec.id}>
+                          <td className="py-3 pr-3 font-semibold tabular-nums text-[#0F172A]">
+                            {rec.date}
+                          </td>
+                          <td className="py-3 pr-3 text-[#475569]">
+                            {office?.name || 'Magomeni Main'}
+                          </td>
+                          <td className="py-3 pr-3 tabular-nums text-[#0F172A]">
+                            {rec.checkInTime}
+                            {rec.checkOutTime ? ` – ${rec.checkOutTime}` : ''}
+                          </td>
+                          <td className="py-3">
+                            <StatusBadge variant={rec.status === 'Late' ? 'amber' : 'green'}>
+                              {rec.status}
+                            </StatusBadge>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

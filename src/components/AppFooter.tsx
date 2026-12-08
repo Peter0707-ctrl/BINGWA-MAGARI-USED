@@ -1,0 +1,61 @@
+import { RefreshCw } from 'lucide-react';
+import { useLanguage } from '../context/LanguageContext';
+import {
+  applyPwaUpdate,
+  checkForPwaUpdate,
+  usePwaUpdate,
+} from '../utils/pwaUpdater';
+
+const COPYRIGHT_YEARS = `2026–${Math.max(2027, new Date().getFullYear())}`;
+
+export function AppFooter() {
+  const { t } = useLanguage();
+  const { updateAvailable, checking, updating, statusMessage } = usePwaUpdate();
+
+  return (
+    <footer className="no-print w-full mt-auto pt-6 pb-5 px-3 sm:px-6 border-t border-[#E2E8F0] bg-[#F8FAFC]">
+      <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#64748B]">
+        <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1 text-center sm:text-left">
+          <span className="font-semibold text-[#334155]">
+            Bingwa Wa Magari Used
+          </span>
+          <span aria-hidden="true">•</span>
+          <span>Magomeni, Dar es Salaam, Tanzania</span>
+        </div>
+        <div className="flex flex-wrap items-center justify-center sm:justify-end gap-x-2 gap-y-1 text-center sm:text-right">
+          <span>{t('footer_portal')}</span>
+          <span aria-hidden="true">•</span>
+          <span>&copy; {COPYRIGHT_YEARS} {t('footer_rights')}</span>
+          <span aria-hidden="true">•</span>
+          <button
+            type="button"
+            disabled={checking || updating}
+            onClick={() => {
+              if (updateAvailable) {
+                void applyPwaUpdate();
+              } else {
+                void checkForPwaUpdate(true);
+              }
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors ${
+              updateAvailable
+                ? 'bg-[#DCFCE7] border-[#86EFAC] text-[#14532D] hover:bg-[#BBF7D0]'
+                : 'bg-white border-[#E2E8F0] text-[#475569] hover:border-[#86EFAC] hover:text-[#14532D]'
+            }`}
+          >
+            <RefreshCw
+              className={`w-3 h-3 ${checking || updating ? 'animate-spin' : ''}`}
+            />
+            {updating
+              ? 'Updating...'
+              : updateAvailable
+              ? 'Update Now'
+              : checking
+              ? 'Checking...'
+              : statusMessage || 'Check Update'}
+          </button>
+        </div>
+      </div>
+    </footer>
+  );
+}

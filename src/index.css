@@ -1,0 +1,180 @@
+@import "@fontsource/fredoka/400.css";
+@import "@fontsource/fredoka/500.css";
+@import "@fontsource/fredoka/600.css";
+@import "@fontsource/fredoka/700.css";
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    font-family: "Fredoka", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: #0f172a;
+    background-color: #f8fafc;
+  }
+
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    margin: 0;
+    font-family: "Fredoka", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: #f8fafc;
+    color: #0f172a;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+    max-width: 100%;
+  }
+
+  .overflow-x-auto {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Prevent Safari on older & newer iPhones from auto-zooming when focusing inputs */
+  @supports (-webkit-touch-callout: none) {
+    @media (max-width: 639px) {
+      input,
+      select,
+      textarea {
+        font-size: 16px;
+      }
+    }
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Silent visual micro-vibration for compact notification toasts (no sound) */
+@keyframes toastVibrate {
+  0% {
+    transform: translate3d(0, 6px, 0);
+    opacity: 0;
+  }
+  20% {
+    transform: translate3d(-4px, 0, 0);
+    opacity: 1;
+  }
+  38% {
+    transform: translate3d(4px, 0, 0);
+  }
+  56% {
+    transform: translate3d(-3px, 0, 0);
+  }
+  74% {
+    transform: translate3d(3px, 0, 0);
+  }
+  90% {
+    transform: translate3d(-1px, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 1;
+  }
+}
+
+.toast-vibrate {
+  animation: toastVibrate 0.36s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes introFadeUp {
+  0% {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes introProgressFill {
+  0% {
+    width: 0%;
+  }
+  100% {
+    width: 100%;
+  }
+}
+
+.intro-fade-up {
+  animation: introFadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.intro-progress-fill {
+  animation: introProgressFill 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes logoBeep {
+  0%, 100% {
+    transform: scale(1);
+  }
+  18% {
+    transform: scale(1.07);
+  }
+  32% {
+    transform: scale(0.985);
+  }
+  48% {
+    transform: scale(1.045);
+  }
+  65% {
+    transform: scale(1);
+  }
+}
+
+@keyframes logoRipple {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1.52);
+    opacity: 0;
+  }
+}
+
+.intro-logo-beep {
+  animation: logoBeep 1.5s ease-in-out infinite;
+}
+
+.intro-logo-ring {
+  animation: logoRipple 1.5s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+}
+
+.intro-logo-ring-delay {
+  animation: logoRipple 1.5s cubic-bezier(0.2, 0.7, 0.3, 1) 0.75s infinite;
+}
+
+@media print {
+  body {
+    background-color: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-full {
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+}
