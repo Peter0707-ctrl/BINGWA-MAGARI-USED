@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
+  ShieldCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -17,6 +19,25 @@ import { TypewriterText } from './TypewriterText';
 
 interface LoginScreenProps {
   onReplayIntro?: () => void;
+}
+
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (
+        el: HTMLElement,
+        options: {
+          sitekey: string;
+          callback: (token: string) => void;
+          'expired-callback'?: () => void;
+          'error-callback'?: () => void;
+          theme?: 'light' | 'dark' | 'auto';
+        }
+      ) => string;
+      reset: (widgetId?: string) => void;
+      remove?: (widgetId?: string) => void;
+    };
+  }
 }
 
 function getGreeting(): string {
@@ -33,7 +54,7 @@ function formatCountdown(totalSec: number): string {
 }
 
 export function LoginScreen(_props: LoginScreenProps) {
-  const { loginWithCredentials, requestPasswordReset } = useApp();
+  const { loginWithCredentials, requestPasswordReset, turnstileSiteKey } = useApp();
   const { t } = useLanguage();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -43,6 +64,18 @@ export function LoginScreen(_props: LoginScreenProps) {
   const [lockedSeconds, setLockedSeconds] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resetSuccess, setResetSuccess] = useState<string | null>(null);
+
+  // Non-Boss 2FA step state (never shown for Director/Boss accounts)
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState<{
+    token: string;
+    accountLabel: string;
+  } | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+
+  // Optional Cloudflare Turnstile state (only active when site key is configured on server)
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
+  const turnstileWidgetIdRef = useRef<string | null>(null);
   const mountedAtRef = useRef<number>(0);
 
   // Check if this device is already locked out on mount
@@ -60,6 +93,56 @@ export function LoginScreen(_props: LoginScreenProps) {
       cancelled = true;
     };
   }, []);
+
+  // Load Cloudflare Turnstile only if configured via server env vars
+  useEffect(() => {
+    if (!turnstileSiteKey || twoFactorChallenge) return;
+    let cancelled = false;
+
+    const renderWidget = () => {
+      if (cancelled || !turnstileContainerRef.current || !window.turnstile) return;
+      if (turnstileWidgetIdRef.current) {
+        try {
+          window.turnstile.remove?.(turnstileWidgetIdRef.current);
+        } catch {
+          // Ignore remove error
+        }
+        turnstileWidgetIdRef.current = null;
+      }
+      turnstileContainerRef.current.innerHTML = '';
+      turnstileWidgetIdRef.current = window.turnstile.render(turnstileContainerRef.current, {
+        sitekey: turnstileSiteKey,
+        theme: 'light',
+        callback: (token) => setTurnstileToken(token),
+        'expired-callback': () => setTurnstileToken(''),
+        'error-callback': () => setTurnstileToken(''),
+      });
+    };
+
+    if (window.turnstile) {
+      renderWidget();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const scriptId = 'cf-turnstile-script';
+    let script = document.getElementById(scriptId) as HTMLScriptElement | null;
+    if (!script) {
+      script = document.createElement('script');
+      script.id = scriptId;
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.defer = true;
+      document.head.appendChild(script);
+    }
+    script.addEventListener('load', renderWidget);
+
+    return () => {
+      cancelled = true;
+      script?.removeEventListener('load', renderWidget);
+    };
+  }, [turnstileSiteKey, twoFactorChallenge]);
 
   // Live countdown timer when system is locked after 4 failed attempts
   useEffect(() => {
@@ -82,8 +165,38 @@ export function LoginScreen(_props: LoginScreenProps) {
     setErrorMessage(null);
     setResetSuccess(null);
 
+    if (twoFactorChallenge) {
+      if (!totpCode.trim()) {
+        setErrorMessage('Enter the 6-digit code from your authenticator app or a recovery code.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const result = await loginWithCredentials(identifier, '', {
+          honeypot,
+          challengeToken: twoFactorChallenge.token,
+          totpCode: totpCode.trim(),
+        });
+        if (!result.ok) {
+          if (result.lockedSeconds && result.lockedSeconds > 0) {
+            setLockedSeconds(result.lockedSeconds);
+          }
+          setErrorMessage(result.reason || 'Invalid verification code.');
+          setTotpCode('');
+        }
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (!identifier.trim() || !password.trim()) {
       setErrorMessage('Enter both your username (or email/phone) and password.');
+      return;
+    }
+
+    if (turnstileSiteKey && !turnstileToken) {
+      setErrorMessage('Please complete the verification check below before signing in.');
       return;
     }
 
@@ -95,13 +208,29 @@ export function LoginScreen(_props: LoginScreenProps) {
 
     setSubmitting(true);
     try {
-      const result = await loginWithCredentials(identifier, password, { honeypot });
+      const result = await loginWithCredentials(identifier, password, {
+        honeypot,
+        turnstileToken: turnstileToken || undefined,
+      });
       if (!result.ok) {
+        if (result.requiresTwoFactor && result.challengeToken) {
+          setTwoFactorChallenge({
+            token: result.challengeToken,
+            accountLabel: result.accountLabel || identifier,
+          });
+          setTotpCode('');
+          setPassword('');
+          return;
+        }
         if (result.lockedSeconds && result.lockedSeconds > 0) {
           setLockedSeconds(result.lockedSeconds);
         }
         setErrorMessage(result.reason || 'Invalid username or password.');
         setPassword('');
+        if (turnstileWidgetIdRef.current && window.turnstile) {
+          window.turnstile.reset(turnstileWidgetIdRef.current);
+          setTurnstileToken('');
+        }
       }
     } finally {
       setSubmitting(false);
@@ -148,17 +277,25 @@ export function LoginScreen(_props: LoginScreenProps) {
 
           <div className="mb-6">
             <h2 className="text-lg font-semibold text-[#0F172A] min-h-[28px]">
-              <TypewriterText
-                text={`${
-                  getGreeting() === 'Good morning'
-                    ? t('greet_morning')
-                    : getGreeting() === 'Good afternoon'
-                    ? t('greet_afternoon')
-                    : t('greet_evening')
-                } — ${t('login_heading_suffix')}`}
-              />
+              {twoFactorChallenge ? (
+                'Authenticator Verification'
+              ) : (
+                <TypewriterText
+                  text={`${
+                    getGreeting() === 'Good morning'
+                      ? t('greet_morning')
+                      : getGreeting() === 'Good afternoon'
+                      ? t('greet_afternoon')
+                      : t('greet_evening')
+                  } — ${t('login_heading_suffix')}`}
+                />
+              )}
             </h2>
-            <p className="text-sm text-[#475569] mt-1">{t('login_subtitle')}</p>
+            <p className="text-sm text-[#475569] mt-1">
+              {twoFactorChallenge
+                ? `Enter the 6-digit code from your authenticator app for ${twoFactorChallenge.accountLabel}.`
+                : t('login_subtitle')}
+            </p>
           </div>
 
           {isLocked && (
@@ -170,7 +307,7 @@ export function LoginScreen(_props: LoginScreenProps) {
               <div className="text-xs text-[#991B1B] leading-relaxed">
                 <p className="font-bold">Sign-In Temporarily Locked</p>
                 <p className="mt-0.5">
-                  Too many incorrect password attempts. Try again in{' '}
+                  Too many incorrect attempts. Try again in{' '}
                   <strong className="tabular-nums">{formatCountdown(lockedSeconds)}</strong> or contact IT Support.
                 </p>
               </div>
@@ -215,69 +352,127 @@ export function LoginScreen(_props: LoginScreenProps) {
               />
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-[#334155] mb-1.5">
-                {t('login_identifier')}
-              </label>
-              <input
-                type="text"
-                autoComplete="username"
-                disabled={isLocked}
-                value={identifier}
-                onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="Username, work email, or phone number"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A] disabled:bg-[#F8FAFC] disabled:opacity-60"
-              />
-            </div>
+            {twoFactorChallenge ? (
+              <>
+                <div>
+                  <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                    6-Digit Authenticator Code (or Recovery Code)
+                  </label>
+                  <div className="relative">
+                    <ShieldCheck className="w-4 h-4 text-[#16A34A] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      autoFocus
+                      disabled={isLocked}
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value)}
+                      placeholder="123456 or XXXX-XXXX"
+                      className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm tracking-widest font-semibold text-[#0F172A] disabled:bg-[#F8FAFC] disabled:opacity-60"
+                    />
+                  </div>
+                </div>
 
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <label className="block text-xs font-semibold text-[#334155]">
-                  {t('login_password')}
-                </label>
+                <button
+                  type="submit"
+                  disabled={submitting || isLocked}
+                  className="w-full py-2.5 px-4 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] font-semibold text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {isLocked
+                    ? `Locked (${formatCountdown(lockedSeconds)})`
+                    : submitting
+                    ? 'Verifying...'
+                    : 'Verify & Sign In'}
+                </button>
+
                 <button
                   type="button"
-                  onClick={handleRequestReset}
-                  className="text-[11px] font-semibold text-[#15803D] hover:underline cursor-pointer"
+                  onClick={() => {
+                    setTwoFactorChallenge(null);
+                    setTotpCode('');
+                    setErrorMessage(null);
+                  }}
+                  className="w-full py-2 px-3 rounded-xl bg-white border border-[#E2E8F0] hover:bg-[#F8FAFC] text-xs font-semibold text-[#475569] cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  {t('login_forgot')}
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back to Sign In
                 </button>
-              </div>
-              <div className="relative">
-                <KeyRound className="w-4 h-4 text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="current-password"
-                  disabled={isLocked}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A] disabled:bg-[#F8FAFC] disabled:opacity-60"
-                />
-                <button
-                  type="button"
-                  disabled={isLocked}
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-40"
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <label className="block text-xs font-semibold text-[#334155] mb-1.5">
+                    {t('login_identifier')}
+                  </label>
+                  <input
+                    type="text"
+                    autoComplete="username"
+                    disabled={isLocked}
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="Username, work email, or phone number"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A] disabled:bg-[#F8FAFC] disabled:opacity-60"
+                  />
+                </div>
 
-            <button
-              type="submit"
-              disabled={submitting || isLocked}
-              className="w-full py-2.5 px-4 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] font-semibold text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
-            >
-              <Lock className="w-4 h-4" />
-              {isLocked
-                ? `Locked (${formatCountdown(lockedSeconds)})`
-                : submitting
-                ? 'Signing in...'
-                : t('login_submit')}
-            </button>
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label className="block text-xs font-semibold text-[#334155]">
+                      {t('login_password')}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleRequestReset}
+                      className="text-[11px] font-semibold text-[#15803D] hover:underline cursor-pointer"
+                    >
+                      {t('login_forgot')}
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      disabled={isLocked}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white border border-[#E2E8F0] focus:border-[#22C55E] focus:outline-none text-sm text-[#0F172A] disabled:bg-[#F8FAFC] disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      disabled={isLocked}
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer disabled:opacity-40"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {turnstileSiteKey && (
+                  <div className="flex justify-center pt-1">
+                    <div ref={turnstileContainerRef} />
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={submitting || isLocked}
+                  className="w-full py-2.5 px-4 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] font-semibold text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
+                >
+                  <Lock className="w-4 h-4" />
+                  {isLocked
+                    ? `Locked (${formatCountdown(lockedSeconds)})`
+                    : submitting
+                    ? 'Signing in...'
+                    : t('login_submit')}
+                </button>
+              </>
+            )}
           </form>
         </div>
       </div>

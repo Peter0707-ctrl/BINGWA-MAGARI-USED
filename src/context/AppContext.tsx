@@ -437,6 +437,8 @@ interface AppContextValue {
   currentUser: StaffMember | null;
   currentRole: RoleDefinition | null;
   isInitialized: boolean;
+  serverConnected: boolean;
+  turnstileSiteKey: string | null;
   cloudSyncStatus: 'local' | 'syncing' | 'synced' | 'conflict' | 'error';
   cloudSyncError: string | null;
   pullLatestFromSameOrigin: () => Promise<{ ok: boolean; message: string }>;
@@ -458,8 +460,35 @@ interface AppContextValue {
   loginWithCredentials: (
     identifier: string,
     password: string,
-    meta?: { honeypot?: string }
-  ) => Promise<{ ok: boolean; reason?: string; lockedSeconds?: number }>;
+    meta?: {
+      honeypot?: string;
+      turnstileToken?: string;
+      challengeToken?: string;
+      totpCode?: string;
+    }
+  ) => Promise<{
+    ok: boolean;
+    reason?: string;
+    lockedSeconds?: number;
+    requiresTwoFactor?: boolean;
+    challengeToken?: string;
+    accountLabel?: string;
+  }>;
+  startTwoFactorSetup: () => Promise<{
+    ok: boolean;
+    secret?: string;
+    otpauthUri?: string;
+    setupToken?: string;
+    message?: string;
+  }>;
+  confirmTwoFactorEnable: (
+    setupToken: string,
+    code: string
+  ) => Promise<{ ok: boolean; recoveryCodes?: string[]; message?: string }>;
+  disableTwoFactor: (
+    password: string,
+    code: string
+  ) => Promise<{ ok: boolean; message?: string }>;
   changeOwnPassword: (
     currentPassword: string,
     newPassword: string
@@ -841,6 +870,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [initialBundle] = useState(() => loadInitialState());
   const [state, setState] = useState<PersistedData>(() => initialBundle.data);
   const [serverInitialized, setServerInitialized] = useState<boolean>(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<
     'local' | 'syncing' | 'synced' | 'conflict' | 'error'
   >(() => (getStoredServerToken() ? 'synced' : 'local'));
@@ -852,24 +882,44 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
   const dismissStorageWarning = useCallback(() => setStorageQuotaWarning(null), []);
 
-  // Detect if a same-origin Railway / Node backend server is already initialized
-  // so employees signing in on a fresh device see LoginScreen instead of First-Run Setup.
+  // Wipe cached workspace data on shared office PCs when signing out / expiring in server-connected mode
+  const wipeSharedBrowserCacheIfServerBacked = useCallback(() => {
+    if (!serverInitialized) return;
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(LEGACY_DEMO_STORAGE_KEY);
+    } catch (err) {
+      logWarn('Security', 'Could not clear localStorage cache on logout', err);
+    }
+    void clearVaultDatabase().catch((err) => {
+      logWarn('Security', 'Could not clear IndexedDB document cache on logout', err);
+    });
+  }, [serverInitialized]);
+
+  // Detect if a same-origin Railway / Node backend server is initialized and whether Turnstile is active
   useEffect(() => {
     let cancelled = false;
-    if (state.staff.length > 0) return;
-    apiRequest<{ ok?: boolean; initialized?: boolean }>('', '/api/auth/status', {
-      method: 'GET',
-      token: null,
-      timeoutMs: 4000,
-    }).then((res) => {
-      if (!cancelled && res.ok && res.data?.initialized) {
+    apiRequest<{ ok?: boolean; initialized?: boolean; turnstileSiteKey?: string | null }>(
+      '',
+      '/api/auth/status',
+      {
+        method: 'GET',
+        token: null,
+        timeoutMs: 4000,
+      }
+    ).then((res) => {
+      if (cancelled || !res.ok || !res.data) return;
+      if (res.data.initialized) {
         setServerInitialized(true);
+      }
+      if (typeof res.data.turnstileSiteKey === 'string' && res.data.turnstileSiteKey.trim()) {
+        setTurnstileSiteKey(res.data.turnstileSiteKey.trim());
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [state.staff.length]);
+  }, []);
 
   const isInitialized = state.staff.length > 0 || serverInitialized;
 
@@ -960,7 +1010,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         } else if (res.status === 401 || res.status === 403) {
           setStoredServerToken(null);
           clearActiveSession();
-          setState((prev) => ({ ...prev, currentUserId: null }));
+          wipeSharedBrowserCacheIfServerBacked();
+          setState(
+            serverInitialized
+              ? { ...createEmptyDataset(), currentUserId: null }
+              : (prev) => ({ ...prev, currentUserId: null })
+          );
           setCloudSyncStatus('local');
           notify({
             title: 'Session Closed',
@@ -986,7 +1041,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [notify, state]);
+  }, [notify, serverInitialized, state, wipeSharedBrowserCacheIfServerBacked]);
 
   // Automatically migrate any legacy inline data: URLs into compressed IndexedDB Vault
   // so localStorage never overflows and existing documents are preserved 100% losslessly.
@@ -1189,6 +1244,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [state.dealFiles, state.sales, state.vehicles]);
 
   useEffect(() => {
+    // Shared-PC protection: when connected to the office server and signed out,
+    // never leave customer/financial records cached in localStorage.
+    if (serverInitialized && !state.currentUserId) {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      return;
+    }
     try {
       // Never persist active auth session in localStorage; sessionStorage handles expiring sessions
       const serialized = JSON.stringify({ ...state, currentUserId: null });
@@ -1204,7 +1269,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         );
       });
     }
-  }, [state]);
+  }, [serverInitialized, state]);
 
   // Cyber-safe session expiry: 30-min inactivity timeout + 8-hour max shift lifetime
   useEffect(() => {
@@ -1220,8 +1285,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let warnedBeforeExpiry = false;
 
     const expireSession = (reason: 'idle' | 'max_age') => {
+      const token = getStoredServerToken();
+      if (token) {
+        void apiRequest('', '/api/auth/logout', { method: 'POST', token }).catch(() => {});
+      }
+      setStoredServerToken(null);
       clearActiveSession();
-      setState((prev) => (prev.currentUserId ? { ...prev, currentUserId: null } : prev));
+      wipeSharedBrowserCacheIfServerBacked();
+      setState((prev) =>
+        prev.currentUserId
+          ? serverInitialized
+            ? { ...createEmptyDataset(), currentUserId: null }
+            : { ...prev, currentUserId: null }
+          : prev
+      );
       notify({
         title: 'Session Expired',
         message:
@@ -1293,7 +1370,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearInterval(intervalId);
     };
-  }, [notify, state.currentUserId]);
+  }, [notify, serverInitialized, state.currentUserId, wipeSharedBrowserCacheIfServerBacked]);
 
   // Automatically sync changes across open tabs/windows (e.g. Sales tab -> Boss tab)
   useEffect(() => {
@@ -1502,7 +1579,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const loginWithCredentials = useCallback(
-    async (identifier: string, password: string, meta?: { honeypot?: string }) => {
+    async (
+      identifier: string,
+      password: string,
+      meta?: {
+        honeypot?: string;
+        turnstileToken?: string;
+        challengeToken?: string;
+        totpCode?: string;
+      }
+    ) => {
       const normalized = identifier.trim().toLowerCase();
       const fingerprint = await getDeviceFingerprint();
 
@@ -1532,18 +1618,39 @@ export function AppProvider({ children }: { children: ReactNode }) {
         token?: string;
         userId?: string;
         retryAfterSeconds?: number;
+        requiresTwoFactor?: boolean;
+        challengeToken?: string;
+        accountLabel?: string;
       }>('', '/api/auth/login', {
         method: 'POST',
         token: null,
-        body: {
-          identifier: identifier.trim(),
-          password: password.trim(),
-          website: meta?.honeypot || '',
-        },
+        body: meta?.challengeToken
+          ? {
+              challengeToken: meta.challengeToken,
+              totpCode: (meta.totpCode || '').trim(),
+              website: meta?.honeypot || '',
+            }
+          : {
+              identifier: identifier.trim(),
+              password: password.trim(),
+              website: meta?.honeypot || '',
+              turnstileToken: meta?.turnstileToken || undefined,
+              totpCode: meta?.totpCode ? meta.totpCode.trim() : undefined,
+            },
         timeoutMs: 6000,
       });
 
+      if (serverAuth.ok && serverAuth.data?.requiresTwoFactor && serverAuth.data?.challengeToken) {
+        return {
+          ok: false,
+          requiresTwoFactor: true,
+          challengeToken: serverAuth.data.challengeToken,
+          accountLabel: serverAuth.data.accountLabel,
+        };
+      }
+
       if (serverAuth.ok && serverAuth.data?.token && serverAuth.data?.userId) {
+        setServerInitialized(true);
         setStoredServerToken(serverAuth.data.token);
         clearFailedLoginAttempts(normalized, fingerprint);
         const stateRes = await apiRequest<{
@@ -1884,6 +1991,87 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [appendActivity, currentUser, hasPermission, notify, state.staff]
   );
 
+  const startTwoFactorSetup = useCallback(async () => {
+    if (!currentUser || currentUser.roleId === 'role-boss' || currentUser.isPrimaryDirector) {
+      return {
+        ok: false,
+        message: 'Two-factor authentication is not used on Director accounts.',
+      };
+    }
+    const res = await apiRequest<{
+      ok?: boolean;
+      secret?: string;
+      otpauthUri?: string;
+      setupToken?: string;
+    }>('', '/api/auth/2fa/setup', { method: 'POST', body: {} });
+    if (!res.ok || !res.data?.secret || !res.data?.setupToken) {
+      return { ok: false, message: res.error || 'Could not start authenticator setup.' };
+    }
+    return {
+      ok: true,
+      secret: res.data.secret,
+      otpauthUri: res.data.otpauthUri,
+      setupToken: res.data.setupToken,
+    };
+  }, [currentUser]);
+
+  const confirmTwoFactorEnable = useCallback(
+    async (setupToken: string, code: string) => {
+      if (!currentUser || currentUser.roleId === 'role-boss' || currentUser.isPrimaryDirector) {
+        return { ok: false, message: 'Two-factor authentication is not used on Director accounts.' };
+      }
+      const res = await apiRequest<{ ok?: boolean; recoveryCodes?: string[] }>(
+        '',
+        '/api/auth/2fa/enable',
+        { method: 'POST', body: { setupToken, code } }
+      );
+      if (!res.ok) {
+        return { ok: false, message: res.error || 'Invalid authenticator code.' };
+      }
+      setState((prev) => ({
+        ...prev,
+        staff: prev.staff.map((s) =>
+          s.id === currentUser.id ? { ...s, totpEnabled: true } : s
+        ),
+      }));
+      notify({
+        title: 'Two-Factor Authentication Enabled',
+        message: 'Save your recovery codes in a safe place.',
+        tone: 'success',
+        recordInHistory: false,
+      });
+      return { ok: true, recoveryCodes: res.data?.recoveryCodes || [] };
+    },
+    [currentUser, notify]
+  );
+
+  const disableTwoFactor = useCallback(
+    async (password: string, code: string) => {
+      if (!currentUser) return { ok: false, message: 'Not signed in.' };
+      const res = await apiRequest<{ ok?: boolean }>('', '/api/auth/2fa/disable', {
+        method: 'POST',
+        body: { password, code },
+      });
+      if (!res.ok) {
+        return { ok: false, message: res.error || 'Could not disable 2FA.' };
+      }
+      setState((prev) => ({
+        ...prev,
+        staff: prev.staff.map((s) =>
+          s.id === currentUser.id ? { ...s, totpEnabled: false } : s
+        ),
+      }));
+      notify({
+        title: 'Two-Factor Authentication Disabled',
+        message: 'Your account now signs in with password only.',
+        tone: 'info',
+        recordInHistory: false,
+      });
+      return { ok: true };
+    },
+    [currentUser, notify]
+  );
+
   const logout = useCallback(() => {
     const token = getStoredServerToken();
     if (token) {
@@ -1893,14 +2081,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     setStoredServerToken(null);
     clearActiveSession();
-    setState((prev) => ({ ...prev, currentUserId: null }));
+    wipeSharedBrowserCacheIfServerBacked();
+    setState((prev) =>
+      serverInitialized
+        ? { ...createEmptyDataset(), currentUserId: null }
+        : { ...prev, currentUserId: null }
+    );
     notify({
       title: 'Signed Out',
       message: 'Your session was closed safely.',
       tone: 'info',
       recordInHistory: false,
     });
-  }, [notify]);
+  }, [notify, serverInitialized, wipeSharedBrowserCacheIfServerBacked]);
 
   const recordCheckIn = useCallback(
     ({
@@ -6186,6 +6379,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         currentUser,
         currentRole,
         isInitialized,
+        serverConnected: serverInitialized || Boolean(getStoredServerToken()),
+        turnstileSiteKey,
         cloudSyncStatus,
         cloudSyncError,
         pullLatestFromSameOrigin,
@@ -6194,6 +6389,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         hasPermission,
         initializeWorkspace,
         loginWithCredentials,
+        startTwoFactorSetup,
+        confirmTwoFactorEnable,
+        disableTwoFactor,
         changeOwnPassword,
         requestPasswordReset,
         resetStaffPassword,

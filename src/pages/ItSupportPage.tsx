@@ -11,6 +11,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { AdminSecurityPanel } from '../components/AdminSecurityPanel';
 import { StatusBadge } from '../components/StatusBadge';
 import { useApp } from '../context/AppContext';
 import { useNotifications } from '../context/NotificationContext';
@@ -1113,6 +1114,9 @@ export function ItSupportPage({ section = 'support' }: ItSupportPageProps) {
           </div>
         </div>
       )}
+
+      {/* Director / IT Access Unlock, 2FA Recovery & Backup Console */}
+      {(section === 'accounts' || section === 'support') && <AdminSecurityPanel />}
     </div>
   );
 }

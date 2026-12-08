@@ -8,6 +8,7 @@ import {
   Calendar,
   Car,
   ClipboardCheck,
+  Copy,
   CreditCard,
   KeyRound,
   LayoutDashboard,
@@ -23,6 +24,7 @@ import {
   ShieldCheck,
   ShieldPlus,
   Ship,
+  Smartphone,
   TrendingUp,
   UserCheck,
   Users,
@@ -79,6 +81,7 @@ export function AppLayout({
     currentUser,
     currentRole,
     sales,
+    serverConnected,
     cloudSyncStatus,
     cloudSyncError,
     pullLatestFromSameOrigin,
@@ -86,6 +89,9 @@ export function AppLayout({
     dismissStorageWarning,
     hasPermission,
     changeOwnPassword,
+    startTwoFactorSetup,
+    confirmTwoFactorEnable,
+    disableTwoFactor,
     logout,
   } = useApp();
   const { notifications, unreadCount, markAllRead } = useNotifications();
@@ -100,6 +106,74 @@ export function AppLayout({
   const [confirmPw, setConfirmPw] = useState('');
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSaving, setPwSaving] = useState(false);
+
+  // Non-Boss 2FA state (explicitly unavailable for Director / Boss accounts)
+  const canUseTwoFactor =
+    serverConnected &&
+    Boolean(currentUser) &&
+    currentRole?.id !== 'role-boss' &&
+    !currentUser?.isPrimaryDirector;
+  const [tfaSetup, setTfaSetup] = useState<{
+    secret: string;
+    otpauthUri: string;
+    setupToken: string;
+  } | null>(null);
+  const [tfaCode, setTfaCode] = useState('');
+  const [tfaDisablePw, setTfaDisablePw] = useState('');
+  const [tfaDisableCode, setTfaDisableCode] = useState('');
+  const [tfaRecoveryCodes, setTfaRecoveryCodes] = useState<string[] | null>(null);
+  const [tfaError, setTfaError] = useState<string | null>(null);
+  const [tfaBusy, setTfaBusy] = useState(false);
+  const [showDisable2fa, setShowDisable2fa] = useState(false);
+
+  const handleStart2fa = async () => {
+    setTfaError(null);
+    setTfaRecoveryCodes(null);
+    setTfaBusy(true);
+    const res = await startTwoFactorSetup();
+    setTfaBusy(false);
+    if (!res.ok || !res.secret || !res.setupToken) {
+      setTfaError(res.message || 'Could not start authenticator setup.');
+      return;
+    }
+    setTfaSetup({
+      secret: res.secret,
+      otpauthUri: res.otpauthUri || '',
+      setupToken: res.setupToken,
+    });
+    setTfaCode('');
+  };
+
+  const handleConfirm2fa = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!tfaSetup) return;
+    setTfaError(null);
+    setTfaBusy(true);
+    const res = await confirmTwoFactorEnable(tfaSetup.setupToken, tfaCode);
+    setTfaBusy(false);
+    if (!res.ok) {
+      setTfaError(res.message || 'Invalid 6-digit code.');
+      return;
+    }
+    setTfaSetup(null);
+    setTfaCode('');
+    setTfaRecoveryCodes(res.recoveryCodes || []);
+  };
+
+  const handleDisable2fa = async (e: FormEvent) => {
+    e.preventDefault();
+    setTfaError(null);
+    setTfaBusy(true);
+    const res = await disableTwoFactor(tfaDisablePw, tfaDisableCode);
+    setTfaBusy(false);
+    if (!res.ok) {
+      setTfaError(res.message || 'Could not disable 2FA.');
+      return;
+    }
+    setShowDisable2fa(false);
+    setTfaDisablePw('');
+    setTfaDisableCode('');
+  };
 
   const handleChangeOwnPassword = async (e: FormEvent) => {
     e.preventDefault();
@@ -461,20 +535,25 @@ export function AppLayout({
         <AppFooter />
       </div>
 
-      {/* Self-Service Change Password Modal */}
+      {/* Self-Service Account Security & Change Password Modal */}
       {pwModalOpen && (
-        <div className="fixed inset-0 z-50 bg-[#0F172A]/40 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-4">
+        <div className="fixed inset-0 z-50 bg-[#0F172A]/40 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-md bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-4 my-auto max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-bold text-[#0F172A]">Change Your Password</h3>
+                <h3 className="text-sm font-bold text-[#0F172A]">Account Security</h3>
                 <p className="text-[11px] text-[#64748B]">
                   {currentUser?.fullName} • {currentUser?.email}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setPwModalOpen(false)}
+                onClick={() => {
+                  setPwModalOpen(false);
+                  setTfaSetup(null);
+                  setTfaError(null);
+                  setShowDisable2fa(false);
+                }}
                 className="p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -542,6 +621,190 @@ export function AppLayout({
                 </button>
               </div>
             </form>
+
+            {/* Optional 2FA Authenticator Setup (Accountant, IT & Staff ONLY — Director/Boss exempted) */}
+            {canUseTwoFactor && (
+              <div className="pt-4 border-t border-[#E2E8F0] space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-[#16A34A]" />
+                    <div>
+                      <p className="text-xs font-bold text-[#0F172A]">
+                        Two-Factor Authentication (2FA)
+                      </p>
+                      <p className="text-[11px] text-[#64748B]">
+                        Google Authenticator / Microsoft Authenticator / Authy
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      currentUser?.totpEnabled
+                        ? 'bg-[#DCFCE7] text-[#15803D]'
+                        : 'bg-[#F1F5F9] text-[#475569]'
+                    }`}
+                  >
+                    {currentUser?.totpEnabled ? 'Active' : 'Off'}
+                  </span>
+                </div>
+
+                {tfaError && (
+                  <p className="text-xs font-medium text-[#991B1B] bg-[#FEE2E2] border border-[#FECACA] rounded-xl px-3 py-2">
+                    {tfaError}
+                  </p>
+                )}
+
+                {tfaRecoveryCodes && tfaRecoveryCodes.length > 0 && (
+                  <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] p-3 space-y-2">
+                    <p className="text-xs font-bold text-[#14532D]">
+                      Save Your One-Time Recovery Codes Now
+                    </p>
+                    <p className="text-[11px] text-[#166534]">
+                      Use any code below if you ever lose your authenticator phone:
+                    </p>
+                    <div className="grid grid-cols-2 gap-1.5 font-mono text-xs font-semibold text-[#0F172A]">
+                      {tfaRecoveryCodes.map((rc) => (
+                        <div
+                          key={rc}
+                          className="bg-white border border-[#BBF7D0] rounded-lg px-2 py-1 text-center"
+                        >
+                          {rc}
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(tfaRecoveryCodes.join('\n'))}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803D] hover:underline cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      Copy Recovery Codes
+                    </button>
+                  </div>
+                )}
+
+                {!currentUser?.totpEnabled && !tfaSetup && (
+                  <button
+                    type="button"
+                    disabled={tfaBusy}
+                    onClick={() => void handleStart2fa()}
+                    className="w-full py-2 px-3 rounded-xl bg-[#F8FAFC] hover:bg-[#F0FDF4] border border-[#CBD5E1] hover:border-[#86EFAC] text-xs font-semibold text-[#0F172A] cursor-pointer"
+                  >
+                    {tfaBusy
+                      ? 'Preparing setup...'
+                      : currentRole?.id === 'role-accountant'
+                      ? 'Enable 2FA (Recommended for Finance)'
+                      : 'Enable Authenticator App (2FA)'}
+                  </button>
+                )}
+
+                {tfaSetup && (
+                  <form onSubmit={(e) => void handleConfirm2fa(e)} className="space-y-2.5 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
+                    <p className="text-[11px] text-[#334155]">
+                      1. Open Google Authenticator / Authy → Add Key manually and paste this secret:
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-white border border-[#CBD5E1] text-[11px] font-mono font-bold text-[#0F172A] break-all">
+                        {tfaSetup.secret}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void navigator.clipboard?.writeText(tfaSetup.secret)}
+                        className="p-2 rounded-lg bg-white border border-[#CBD5E1] hover:bg-[#F1F5F9] text-[#334155] cursor-pointer"
+                        title="Copy setup key"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {tfaSetup.otpauthUri && (
+                      <a
+                        href={tfaSetup.otpauthUri}
+                        className="inline-block text-[11px] font-semibold text-[#15803D] hover:underline"
+                      >
+                        Or tap here to open Authenticator app directly
+                      </a>
+                    )}
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#334155] mb-1">
+                        2. Enter the 6-digit code shown in the app *
+                      </label>
+                      <input
+                        required
+                        type="text"
+                        inputMode="numeric"
+                        value={tfaCode}
+                        onChange={(e) => setTfaCode(e.target.value)}
+                        placeholder="123456"
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#CBD5E1] text-xs font-semibold tracking-widest focus:border-[#22C55E] focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setTfaSetup(null)}
+                        className="px-3 py-1.5 rounded-xl bg-white border border-[#E2E8F0] text-xs font-semibold text-[#475569] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={tfaBusy}
+                        className="px-3 py-1.5 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] text-[#052E16] text-xs font-bold cursor-pointer"
+                      >
+                        {tfaBusy ? 'Activating...' : 'Activate 2FA'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {currentUser?.totpEnabled && !showDisable2fa && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDisable2fa(true)}
+                    className="w-full py-2 px-3 rounded-xl bg-white border border-[#FECACA] hover:bg-[#FEE2E2] text-xs font-semibold text-[#991B1B] cursor-pointer"
+                  >
+                    Disable 2FA
+                  </button>
+                )}
+
+                {currentUser?.totpEnabled && showDisable2fa && (
+                  <form onSubmit={(e) => void handleDisable2fa(e)} className="space-y-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] p-3">
+                    <input
+                      required
+                      type="password"
+                      value={tfaDisablePw}
+                      onChange={(e) => setTfaDisablePw(e.target.value)}
+                      placeholder="Current password"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#CBD5E1] text-xs"
+                    />
+                    <input
+                      required
+                      type="text"
+                      value={tfaDisableCode}
+                      onChange={(e) => setTfaDisableCode(e.target.value)}
+                      placeholder="Current 6-digit code or recovery code"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#CBD5E1] text-xs"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowDisable2fa(false)}
+                        className="px-3 py-1.5 rounded-xl bg-white border border-[#E2E8F0] text-xs font-semibold text-[#475569] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={tfaBusy}
+                        className="px-3 py-1.5 rounded-xl bg-[#991B1B] text-white text-xs font-bold cursor-pointer"
+                      >
+                        {tfaBusy ? 'Disabling...' : 'Confirm Disable'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

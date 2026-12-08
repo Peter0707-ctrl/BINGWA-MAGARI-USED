@@ -15,6 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { AdminSecurityPanel } from '../components/AdminSecurityPanel';
 import { StatusBadge } from '../components/StatusBadge';
 import { useApp } from '../context/AppContext';
 import { useNotifications } from '../context/NotificationContext';
@@ -131,7 +132,7 @@ export function SettingsPage() {
           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#FECACA] hover:bg-[#FEF2F2] text-xs font-semibold text-[#991B1B] cursor-pointer shrink-0"
         >
           <RotateCcw className="w-3.5 h-3.5" />
-          Reset Prototype Data
+          Reset Workspace
         </button>
       </div>
 
@@ -505,6 +506,9 @@ export function SettingsPage() {
           </div>
         )}
       </div>
+
+      {/* Director & IT Access Unlock, Encrypted Backups & Audit Console */}
+      <AdminSecurityPanel />
 
       {/* Backend Database & Multi-Device Server Sync (Push + Pull with Vaulted Documents) */}
       <div className="bg-white border border-[#E2E8F0] rounded-2xl p-5 space-y-3">

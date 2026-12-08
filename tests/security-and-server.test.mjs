@@ -4,12 +4,17 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { decryptBackupPayload } from '../server/backup.mjs';
+import { generateTotpCode } from '../server/totp.mjs';
 
 const TEST_PORT = 4289;
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
+const TEST_SESSION_SECRET = 'test-session-secret-with-at-least-32-characters-001';
+const TEST_BACKUP_KEY = 'test-backup-aes256-gcm-encryption-key-002';
 
 let tmpDir = '';
 let dataDir = '';
+let backupDir = '';
 let serverProc = null;
 
 function waitForServerReady(proc) {
@@ -39,16 +44,19 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
   before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bingwa-sec-test-'));
     dataDir = path.join(tmpDir, 'data');
-    const backupDir = path.join(tmpDir, 'backups');
+    backupDir = path.join(tmpDir, 'backups');
     serverProc = spawn(process.execPath, ['server/index.mjs'], {
       cwd: process.cwd(),
       env: {
         ...process.env,
         PORT: String(TEST_PORT),
         HOST: '127.0.0.1',
+        DATABASE_URL: '',
         BINGWA_DATA_DIR: dataDir,
         BINGWA_BACKUP_DIR: backupDir,
-        BINGWA_SESSION_SECRET: 'test-session-secret-with-at-least-32-characters-001',
+        BINGWA_SESSION_SECRET: TEST_SESSION_SECRET,
+        BINGWA_BACKUP_ENCRYPTION_KEY: TEST_BACKUP_KEY,
+        BINGWA_AUTO_BACKUP_HOURS: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -95,7 +103,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.equal(missingAssetRes.status, 404);
   });
 
-  it('rejects unauthenticated access to /api/state and /api/backup with 401', async () => {
+  it('rejects unauthenticated access to protected APIs with 401', async () => {
     const getState = await fetch(`${BASE_URL}/api/state`, {
       headers: { 'X-Forwarded-For': '10.10.0.2' },
     });
@@ -113,6 +121,11 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       headers: { 'X-Forwarded-For': '10.10.0.2' },
     });
     assert.equal(backup.status, 401);
+
+    const adminSec = await fetch(`${BASE_URL}/api/admin/security/status`, {
+      headers: { 'X-Forwarded-For': '10.10.0.2' },
+    });
+    assert.equal(adminSec.status, 401);
   });
 
   it('blocks malicious scanner User-Agents (403) and auto-bans IPs probing exploit paths', async () => {
@@ -124,7 +137,6 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(scannerRes.status, 403);
 
-    // 3 exploit probes from attacker IP should trigger automatic 60-min IP ban
     const attackerIp = '10.10.0.4';
     for (const probePath of ['/.env', '/.git/config', '/wp-login.php']) {
       const probeRes = await fetch(`${BASE_URL}${probePath}`, {
@@ -154,7 +166,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
         directorPassword: '1234',
         state: {
           roles: [
-            { id: 'role-boss', name: 'Director', department: 'Exec', description: '', permissions: ['view_cost_profit', 'manage_staff_access', 'manage_office_settings'] },
+            { id: 'role-boss', name: 'Director', department: 'Exec', description: '', permissions: ['view_cost_profit', 'manage_staff_access', 'manage_office_settings', 'view_all_staff_reports'] },
           ],
           offices: [{ id: 'office-1', name: 'Main Yard', address: 'Dar', lat: -6.8, lng: 39.2, radiusMeters: 50, dailyCheckInCode: 'TEST', allowAuthorizedPcTerminal: true }],
           staff: [{ id: 'staff-dir-1', fullName: 'Test Director', username: 'director', roleId: 'role-boss', officeId: 'office-1', phone: '+255712000001', email: 'director@company.co.tz', isPrimaryDirector: true, status: 'Active', joinedDate: '2026-12-08' }],
@@ -163,7 +175,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(weakRes.status, 400);
 
-    // Succeed with strong password
+    // Succeed with strong password and multi-role staff for RBAC/2FA tests
     const setupRes = await fetch(`${BASE_URL}/api/auth/setup`, {
       method: 'POST',
       headers: {
@@ -175,19 +187,38 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
         directorPassword: 'StrongPassword2026!',
         state: {
           roles: [
-            { id: 'role-boss', name: 'Director', department: 'Exec', description: '', permissions: ['view_cost_profit', 'manage_staff_access', 'manage_office_settings'] },
+            { id: 'role-boss', name: 'Director', department: 'Exec', description: '', permissions: ['view_cost_profit', 'manage_staff_access', 'manage_office_settings', 'view_all_staff_reports'] },
             { id: 'role-sales', name: 'Sales Agent', department: 'Sales', description: '', permissions: ['view_dashboard', 'manage_sales'] },
+            { id: 'role-accountant', name: 'Accountant', department: 'Finance', description: '', permissions: ['view_dashboard', 'view_cost_profit', 'view_all_staff_reports', 'manage_expenses'] },
           ],
           offices: [{ id: 'office-1', name: 'Main Yard', address: 'Dar', lat: -6.8, lng: 39.2, radiusMeters: 50, dailyCheckInCode: 'TEST', allowAuthorizedPcTerminal: true }],
           staff: [
             { id: 'staff-dir-1', fullName: 'Test Director', username: 'director', roleId: 'role-boss', officeId: 'office-1', phone: '+255712000001', email: 'director@company.co.tz', isPrimaryDirector: true, status: 'Active', joinedDate: '2026-12-08' },
-            { id: 'staff-sales-1', fullName: 'Sales Agent One', username: 'sales1', roleId: 'role-sales', officeId: 'office-1', phone: '+255712000002', email: 'sales1@company.co.tz', pin: 'SalesPass2026!', status: 'Active', joinedDate: '2026-12-08' },
+            { id: 'staff-sales-1', fullName: 'Sales Desk One', username: 'sales1', roleId: 'role-sales', officeId: 'office-1', phone: '+255712000002', email: 'sales1@company.co.tz', pin: 'SalesPass2026!', status: 'Active', joinedDate: '2026-12-08' },
+            { id: 'staff-sales-2', fullName: 'Sales Desk Two', username: 'sales2', roleId: 'role-sales', officeId: 'office-1', phone: '+255712000003', email: 'sales2@company.co.tz', pin: 'SalesTwo2026!', status: 'Active', joinedDate: '2026-12-08' },
+            { id: 'staff-acc-1', fullName: 'Finance Officer', username: 'accountant', roleId: 'role-accountant', officeId: 'office-1', phone: '+255712000004', email: 'finance@company.co.tz', pin: 'FinancePass2026!', status: 'Active', joinedDate: '2026-12-08' },
           ],
           vehicles: [
             { id: 'veh-1', make: 'Toyota', model: 'Harrier', year: 2018, plate: 'T 123 ABC', buyingPriceTzs: 25000000, sellingPriceTzs: 31000000, status: 'Available' },
           ],
           sales: [
-            { id: 'sale-1', vehicleId: 'veh-1', amountTzs: 31000000, bossProfitTzs: 4500000, bossProfitNote: 'Net after broker' },
+            { id: 'sale-1', vehicleId: 'veh-1', salesAgentId: 'staff-sales-1', amountTzs: 31000000, bossProfitTzs: 4500000, bossProfitNote: 'Net after broker' },
+            { id: 'sale-2', vehicleId: 'veh-1', salesAgentId: 'staff-sales-2', amountTzs: 32000000, bossProfitTzs: 5200000, bossProfitNote: 'Desk 2 confidential' },
+          ],
+          dealFiles: [
+            { id: 'deal-1', assignedSalesStaffId: 'staff-sales-1', clientName: 'Desk One Client', clientPhone: '+255700111111', stage: 'At Sales Desk' },
+            { id: 'deal-2', assignedSalesStaffId: 'staff-sales-2', clientName: 'Desk Two Private Client', clientPhone: '+255700222222', stage: 'At Sales Desk' },
+          ],
+          leads: [
+            { id: 'lead-1', assignedStaffId: 'staff-sales-1', clientName: 'Lead One', clientPhone: '+255700333333' },
+            { id: 'lead-2', assignedStaffId: 'staff-sales-2', clientName: 'Lead Two Secret', clientPhone: '+255700444444' },
+          ],
+          attendance: [
+            { id: 'att-1', staffId: 'staff-sales-1', date: '2026-12-08', status: 'Present' },
+            { id: 'att-2', staffId: 'staff-sales-2', date: '2026-12-08', status: 'Late' },
+          ],
+          expenses: [
+            { id: 'exp-1', category: 'Fuel', description: 'Yard generator', amountTzs: 120000 },
           ],
         },
       }),
@@ -292,7 +323,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     const { token } = await loginRes.json();
     assert.ok(token);
 
-    // Simulate mobile phone switching from Wi-Fi IP to 4G IP with same mobile-safe fingerprint -> MUST succeed
+    // Simulate mobile switching Wi-Fi -> 4G IP with same mobile-safe fingerprint -> MUST succeed
     const afterNetworkSwitch = await fetch(`${BASE_URL}/api/state`, {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -302,7 +333,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(afterNetworkSwitch.status, 200);
 
-    // Hacker steals token and replays it from a different device fingerprint -> 401 + token revoked
+    // Hacker steals token and replays it from another device fingerprint -> 401 + token revoked
     const stolenReplay = await fetch(`${BASE_URL}/api/state`, {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -322,7 +353,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(afterRevoke.status, 401);
 
-    // Re-login and verify stripping X-Device-Fingerprint header is also rejected (401)
+    // Stripping X-Device-Fingerprint header is also rejected (401)
     const login2 = await fetch(`${BASE_URL}/api/auth/login`, {
       method: 'POST',
       headers: {
@@ -345,7 +376,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.equal(missingFpReplay.status, 401);
   });
 
-  it('enforces server-side RBAC field shielding and blocks DevTools privilege escalation on PUT /api/state', async () => {
+  it('enforces server-side row-level isolation, safe hidden-row merge, cost shielding, and blocks DevTools privilege escalation', async () => {
     const salesFp = 'sales_phone_fp_555';
     const salesLogin = await fetch(`${BASE_URL}/api/auth/login`, {
       method: 'POST',
@@ -362,7 +393,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.equal(salesLogin.status, 200);
     const { token: salesToken } = await salesLogin.json();
 
-    // GET /api/state MUST strip secret buyingPriceTzs and bossProfitTzs for Sales Agent
+    // GET /api/state MUST strip secret costs AND isolate Sales Desk 2's private rows completely over the wire
     const salesStateRes = await fetch(`${BASE_URL}/api/state`, {
       headers: {
         Authorization: `Bearer ${salesToken}`,
@@ -372,15 +403,32 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(salesStateRes.status, 200);
     const salesJson = await salesStateRes.json();
-    assert.equal(salesJson.state.data.vehicles[0].buyingPriceTzs, 0);
-    assert.equal(salesJson.state.data.sales[0].bossProfitTzs, undefined);
+    const sData = salesJson.state.data;
+    assert.equal(sData.vehicles[0].buyingPriceTzs, 0);
+    assert.equal(sData.sales.length, 1);
+    assert.equal(sData.sales[0].id, 'sale-1');
+    assert.equal(sData.sales[0].bossProfitTzs, undefined);
+    assert.equal(sData.dealFiles.length, 1);
+    assert.equal(sData.dealFiles[0].id, 'deal-1');
+    assert.equal(sData.leads.length, 1);
+    assert.equal(sData.leads[0].id, 'lead-1');
+    assert.equal(sData.attendance.length, 1);
+    assert.equal(sData.attendance[0].staffId, 'staff-sales-1');
+    assert.equal(sData.expenses.length, 0);
 
-    // Malicious Sales Agent tries to tamper via DevTools: overwrite buying price, escalate own role to role-boss, and edit role permissions
-    const tampered = structuredClone(salesJson.state.data);
+    // Malicious Sales Agent tampers via DevTools: overwrites cost, escalates own role to role-boss, edits roles, and pushes filtered arrays
+    const tampered = structuredClone(sData);
     tampered.vehicles[0].buyingPriceTzs = 1;
     tampered.sales[0].bossProfitTzs = 0;
     tampered.staff[1].roleId = 'role-boss';
     tampered.roles[1].permissions.push('view_cost_profit');
+    tampered.dealFiles.push({
+      id: 'deal-new-from-desk1',
+      assignedSalesStaffId: 'staff-sales-1',
+      clientName: 'Legit New Client',
+      clientPhone: '+255700999999',
+      stage: 'At Sales Desk',
+    });
 
     const tamperedPut = await fetch(`${BASE_URL}/api/state`, {
       method: 'PUT',
@@ -394,7 +442,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(tamperedPut.status, 200);
 
-    // Verify Director still sees intact buyingPriceTzs, bossProfitTzs, and unchanged roles/staff permissions
+    // Director verifies ALL hidden Desk 2 rows + expenses + secret costs + unchanged roles survived intact!
     const dirFp = 'director_verify_fp_777';
     const dirLogin = await fetch(`${BASE_URL}/api/auth/login`, {
       method: 'POST',
@@ -417,10 +465,178 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       },
     });
     const dirJson = await dirStateRes.json();
-    assert.equal(dirJson.state.data.vehicles[0].buyingPriceTzs, 25000000);
-    assert.equal(dirJson.state.data.sales[0].bossProfitTzs, 4500000);
-    assert.equal(dirJson.state.data.staff[1].roleId, 'role-sales');
-    assert.equal(dirJson.state.data.roles[1].permissions.includes('view_cost_profit'), false);
+    const dData = dirJson.state.data;
+    assert.equal(dData.vehicles[0].buyingPriceTzs, 25000000);
+    assert.equal(dData.sales.length, 2);
+    assert.equal(dData.sales.find((s) => s.id === 'sale-1').bossProfitTzs, 4500000);
+    assert.equal(dData.sales.find((s) => s.id === 'sale-2').bossProfitTzs, 5200000);
+    assert.equal(dData.dealFiles.length, 3); // deal-1 + deal-new-from-desk1 + hidden deal-2!
+    assert.ok(dData.dealFiles.some((d) => d.id === 'deal-2'));
+    assert.equal(dData.leads.length, 2);
+    assert.equal(dData.attendance.length, 2);
+    assert.equal(dData.expenses.length, 1);
+    assert.equal(dData.staff[1].roleId, 'role-sales');
+    assert.equal(dData.roles[1].permissions.includes('view_cost_profit'), false);
+  });
+
+  it('supports TOTP 2FA + recovery codes for Accountant while strictly exempting Director/Boss', async () => {
+    const dirFp = 'dir_2fa_check_fp';
+    const dirLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.11', 'X-Device-Fingerprint': dirFp },
+      body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+    });
+    const { token: dirToken } = await dirLogin.json();
+
+    // Boss MUST be exempted from 2FA setup (403)
+    const boss2faRes = await fetch(`${BASE_URL}/api/auth/2fa/setup`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirToken}`,
+        'X-Forwarded-For': '10.10.0.11',
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(boss2faRes.status, 403);
+
+    // Accountant sets up 2FA
+    const accFp = 'acc_phone_fp_888';
+    const accLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.12', 'X-Device-Fingerprint': accFp },
+      body: JSON.stringify({ identifier: 'accountant', password: 'FinancePass2026!' }),
+    });
+    assert.equal(accLogin.status, 200);
+    const { token: accToken } = await accLogin.json();
+
+    const setup2fa = await fetch(`${BASE_URL}/api/auth/2fa/setup`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accToken}`,
+        'X-Forwarded-For': '10.10.0.12',
+        'X-Device-Fingerprint': accFp,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(setup2fa.status, 200);
+    const setup2faBody = await setup2fa.json();
+    assert.ok(setup2faBody.secret);
+    assert.ok(setup2faBody.setupToken);
+
+    const liveCode = generateTotpCode(setup2faBody.secret);
+    const enable2fa = await fetch(`${BASE_URL}/api/auth/2fa/enable`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accToken}`,
+        'X-Forwarded-For': '10.10.0.12',
+        'X-Device-Fingerprint': accFp,
+      },
+      body: JSON.stringify({ setupToken: setup2faBody.setupToken, code: liveCode }),
+    });
+    assert.equal(enable2fa.status, 200);
+    const enableBody = await enable2fa.json();
+    assert.equal(enableBody.recoveryCodes.length, 6);
+
+    // Next Accountant login MUST require 2FA challenge first
+    const step1 = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.12', 'X-Device-Fingerprint': accFp },
+      body: JSON.stringify({ identifier: 'accountant', password: 'FinancePass2026!' }),
+    });
+    assert.equal(step1.status, 200);
+    const step1Body = await step1.json();
+    assert.equal(step1Body.requiresTwoFactor, true);
+    assert.equal(step1Body.token, undefined);
+
+    // Wrong 2FA code rejected (401)
+    const badCodeRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.12', 'X-Device-Fingerprint': accFp },
+      body: JSON.stringify({ challengeToken: step1Body.challengeToken, totpCode: '000000' }),
+    });
+    assert.equal(badCodeRes.status, 401);
+
+    // Valid live TOTP code completes login
+    const step2 = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.12', 'X-Device-Fingerprint': accFp },
+      body: JSON.stringify({
+        challengeToken: step1Body.challengeToken,
+        totpCode: generateTotpCode(setup2faBody.secret),
+      }),
+    });
+    assert.equal(step2.status, 200);
+    const step2Body = await step2.json();
+    assert.ok(step2Body.token);
+
+    // Recovery code also works once, then cannot be reused
+    const rcStep1 = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.12', 'X-Device-Fingerprint': accFp },
+        body: JSON.stringify({ identifier: 'accountant', password: 'FinancePass2026!' }),
+      })
+    ).json();
+    const rcUse = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.12', 'X-Device-Fingerprint': accFp },
+      body: JSON.stringify({
+        challengeToken: rcStep1.challengeToken,
+        totpCode: enableBody.recoveryCodes[0],
+      }),
+    });
+    assert.equal(rcUse.status, 200);
+
+    // Director resets Accountant 2FA (lost phone recovery)
+    const resetRes = await fetch(`${BASE_URL}/api/admin/security/reset-2fa`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirToken}`,
+        'X-Forwarded-For': '10.10.0.11',
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({ staffId: 'staff-acc-1' }),
+    });
+    assert.equal(resetRes.status, 200);
+  });
+
+  it('creates AES-256-GCM encrypted server backups and blocks non-admins from backup endpoint', async () => {
+    const dirFp = 'dir_backup_fp';
+    const dirLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.13', 'X-Device-Fingerprint': dirFp },
+      body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+    });
+    const { token: dirToken } = await dirLogin.json();
+
+    const backupRes = await fetch(`${BASE_URL}/api/admin/security/backup-now`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirToken}`,
+        'X-Forwarded-For': '10.10.0.13',
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(backupRes.status, 200);
+    const backupBody = await backupRes.json();
+    assert.equal(backupBody.encrypted, true);
+    assert.ok(backupBody.backupFile.endsWith('.enc.json'));
+
+    const rawDiskText = fs.readFileSync(path.join(backupDir, backupBody.backupFile), 'utf8');
+    // Plaintext vehicle/client details MUST NOT be readable on disk
+    assert.equal(rawDiskText.includes('Harrier'), false);
+    assert.equal(rawDiskText.includes('25000000'), false);
+
+    // Decryption round-trip restores intact data
+    const decrypted = decryptBackupPayload(JSON.parse(rawDiskText), TEST_BACKUP_KEY);
+    assert.equal(decrypted.data.vehicles[0].buyingPriceTzs, 25000000);
   });
 
   it('catches automated bots via honeypot (403) and blocks cross-origin CSRF requests (403)', async () => {
@@ -442,7 +658,6 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.equal(honeypotRes.status, 403);
     assert.ok(Number(honeypotRes.headers.get('retry-after')) > 0);
 
-    // Bot is now immediately locked out on subsequent normal request
     const followUp = await fetch(`${BASE_URL}/api/auth/login`, {
       method: 'POST',
       headers: {
@@ -457,7 +672,6 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(followUp.status, 429);
 
-    // Cross-origin CSRF attack rejected with 403
     const csrfRes = await fetch(`${BASE_URL}/api/auth/login`, {
       method: 'POST',
       headers: {
@@ -473,11 +687,10 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.equal(csrfRes.status, 403);
   });
 
-  it('enforces strict 4-attempt brute-force lockout (429 on 4th failure) and records immutable security audit log', async () => {
+  it('enforces strict 4-attempt lockout, allows Director Admin Unlock, and records immutable audit log', async () => {
     const bruteIp = '10.10.0.10';
     const bruteFp = 'brute_device_fp_123';
 
-    // Attempts 1, 2, 3 -> 401 Unauthorized
     for (let i = 1; i <= 3; i += 1) {
       const bad = await fetch(`${BASE_URL}/api/auth/login`, {
         method: 'POST',
@@ -487,14 +700,14 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
           'X-Device-Fingerprint': bruteFp,
         },
         body: JSON.stringify({
-          identifier: 'director@company.co.tz',
+          identifier: 'sales2',
           password: `WrongPass${i}!`,
         }),
       });
       assert.equal(bad.status, 401);
     }
 
-    // 4th failed attempt MUST immediately lock the system with 429 + Retry-After
+    // 4th failed attempt MUST immediately lock with 429
     const fourthBad = await fetch(`${BASE_URL}/api/auth/login`, {
       method: 'POST',
       headers: {
@@ -503,14 +716,14 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
         'X-Device-Fingerprint': bruteFp,
       },
       body: JSON.stringify({
-        identifier: 'director@company.co.tz',
+        identifier: 'sales2',
         password: 'WrongPass4!',
       }),
     });
     assert.equal(fourthBad.status, 429);
     assert.ok(Number(fourthBad.headers.get('retry-after')) > 0);
 
-    // 5th attempt even with the CORRECT password MUST remain locked (429)
+    // 5th attempt even with CORRECT password MUST remain locked (429)
     const validWhileLocked = await fetch(`${BASE_URL}/api/auth/login`, {
       method: 'POST',
       headers: {
@@ -519,22 +732,76 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
         'X-Device-Fingerprint': bruteFp,
       },
       body: JSON.stringify({
-        identifier: 'director@company.co.tz',
-        password: 'StrongPassword2026!',
+        identifier: 'sales2',
+        password: 'SalesTwo2026!',
       }),
     });
     assert.equal(validWhileLocked.status, 429);
 
-    // Verify immutable append-only security audit log was written on disk
+    // Director inspects Admin Security Status and unlocks all lockouts immediately
+    const dirFp = 'dir_unlock_fp';
+    const dirLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.14', 'X-Device-Fingerprint': dirFp },
+      body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+    });
+    const { token: dirToken } = await dirLogin.json();
+
+    const secStatusRes = await fetch(`${BASE_URL}/api/admin/security/status`, {
+      headers: { Authorization: `Bearer ${dirToken}`, 'X-Forwarded-For': '10.10.0.14', 'X-Device-Fingerprint': dirFp },
+    });
+    assert.equal(secStatusRes.status, 200);
+    const secStatus = await secStatusRes.json();
+    assert.ok(secStatus.activeLockouts.some((l) => l.key === 'acct:sales2'));
+
+    const unlockRes = await fetch(`${BASE_URL}/api/admin/security/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirToken}`,
+        'X-Forwarded-For': '10.10.0.14',
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({ unlockAll: true }),
+    });
+    assert.equal(unlockRes.status, 200);
+    const unlockBody = await unlockRes.json();
+    assert.equal(unlockBody.activeLockouts.length, 0);
+
+    // Immediately after Admin Unlock, sales2 can sign in cleanly!
+    const afterUnlock = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': bruteIp,
+        'X-Device-Fingerprint': bruteFp,
+      },
+      body: JSON.stringify({
+        identifier: 'sales2',
+        password: 'SalesTwo2026!',
+      }),
+    });
+    assert.equal(afterUnlock.status, 200);
+
+    // Verify immutable append-only security audit log recorded every critical event
     const auditFile = path.join(dataDir, 'security_audit.jsonl');
     assert.equal(fs.existsSync(auditFile), true);
     const auditText = fs.readFileSync(auditFile, 'utf8');
-    assert.ok(auditText.includes('WORKSPACE_INITIALIZED'));
-    assert.ok(auditText.includes('SCANNER_IP_BANNED'));
-    assert.ok(auditText.includes('TOKEN_FINGERPRINT_MISMATCH'));
-    assert.ok(auditText.includes('TOKEN_FINGERPRINT_MISSING'));
-    assert.ok(auditText.includes('BOT_HONEYPOT_LOCKED'));
-    assert.ok(auditText.includes('CSRF_ORIGIN_BLOCKED'));
-    assert.ok(auditText.includes('LOGIN_LOCKED_4_FAILURES'));
+    for (const expectedEvent of [
+      'WORKSPACE_INITIALIZED',
+      'SCANNER_IP_BANNED',
+      'TOKEN_FINGERPRINT_MISMATCH',
+      'TOKEN_FINGERPRINT_MISSING',
+      'TWO_FACTOR_ENABLED',
+      'LOGIN_SUCCESS_2FA',
+      'ADMIN_RESET_STAFF_2FA',
+      'SERVER_BACKUP_CREATED',
+      'BOT_HONEYPOT_LOCKED',
+      'CSRF_ORIGIN_BLOCKED',
+      'LOGIN_LOCKED_4_FAILURES',
+      'ADMIN_UNLOCKED_ALL_LOCKOUTS',
+    ]) {
+      assert.ok(auditText.includes(expectedEvent), `Missing audit event: ${expectedEvent}`);
+    }
   });
 });

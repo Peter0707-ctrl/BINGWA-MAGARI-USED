@@ -83,6 +83,7 @@ export interface StaffMember {
   /** @deprecated Legacy field migrated automatically to PBKDF2 passwordHash on first login */
   pin?: string;
   hasPassword?: boolean;
+  totpEnabled?: boolean;
   isPrimaryDirector?: boolean;
   mustChangePassword?: boolean;
   status: StaffStatus;
