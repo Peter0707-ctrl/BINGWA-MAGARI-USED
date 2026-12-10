@@ -14,6 +14,7 @@ import {
   EyeOff,
   FileSpreadsheet,
   FileText,
+  FolderArchive,
   KeyRound,
   LayoutDashboard,
   Lock,
@@ -74,6 +75,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'it', labelKey: 'nav_it', icon: Wrench },
   { id: 'it_accounts', labelKey: 'nav_it_accounts', icon: KeyRound },
   { id: 'it_roles', labelKey: 'nav_it_roles', icon: ShieldPlus },
+  { id: 'document_vault', labelKey: 'nav_document_vault', icon: FolderArchive },
   { id: 'staff', labelKey: 'nav_staff', icon: Users },
   { id: 'settings', labelKey: 'nav_settings', icon: Settings },
 ];

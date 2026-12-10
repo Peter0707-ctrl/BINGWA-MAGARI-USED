@@ -33,6 +33,9 @@ const DashboardPage = lazy(() =>
 const DealPipelinePage = lazy(() =>
   import('./pages/DealPipelinePage').then((m) => ({ default: m.DealPipelinePage }))
 );
+const DocumentVaultPage = lazy(() =>
+  import('./pages/DocumentVaultPage').then((m) => ({ default: m.DocumentVaultPage }))
+);
 const ExpensesPage = lazy(() =>
   import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage }))
 );
@@ -234,6 +237,10 @@ function WorkspaceShell() {
             {effectivePage === 'it_roles' && hasPermission('manage_it_assets') && (
               <ItSupportPage key="it-roles" section="roles" />
             )}
+            {effectivePage === 'document_vault' &&
+              canAccessPage('document_vault', currentRole, hasPermission, currentUser) && (
+                <DocumentVaultPage />
+              )}
             {effectivePage === 'staff' && hasPermission('manage_staff_access') && (
               <StaffAccessPage />
             )}

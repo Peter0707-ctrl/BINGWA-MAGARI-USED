@@ -1679,4 +1679,82 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.ok(decrypted.documents['doc_police_evidence_001']);
     assert.ok(decrypted.invoices.some((inv) => inv.invoiceNo === 'INV-2026-TRA-001'));
   });
+
+  it('restricts IT Support security view to staff-only (no bots/IP bans/backups) and enables Boss & IT Document Vault search', async () => {
+    const itIp = '10.10.0.91';
+    const itFp = 'it_vault_fp_001';
+    const itLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': itIp, 'X-Device-Fingerprint': itFp },
+      body: JSON.stringify({ identifier: 'amina.it@bingwamagariused.com', password: 'ItOfficer2026!' }),
+    }).then((r) => r.json());
+    assert.equal(itLogin.ok, true);
+
+    // Trigger a bot/scanner probe so a ban: entry and MALICIOUS_UA_BLOCKED audit log exist
+    await fetch(`${BASE_URL}/api/auth/status`, {
+      headers: { 'User-Agent': 'sqlmap/1.7', 'X-Forwarded-For': '10.10.0.250' },
+    });
+
+    // IT Support security status MUST hide bot/scanner/IP bans and backup metadata
+    const itSecRes = await fetch(`${BASE_URL}/api/admin/security/status`, {
+      headers: { Authorization: `Bearer ${itLogin.token}`, 'X-Forwarded-For': itIp, 'X-Device-Fingerprint': itFp },
+    });
+    assert.equal(itSecRes.status, 200);
+    const itSec = await itSecRes.json();
+    assert.equal(itSec.scope, 'it_staff_only');
+    assert.equal(itSec.lastBackup, null);
+    assert.equal(
+      itSec.activeLockouts.some((l) => l.type === 'ban' || l.type === 'ip'),
+      false
+    );
+    assert.equal(
+      itSec.recentAudit.some((ev) => ev.event === 'MALICIOUS_UA_BLOCKED' || ev.event === 'SCANNER_IP_BANNED'),
+      false
+    );
+
+    // IT Support CANNOT trigger server backups (Boss only) or unlock a bot IP ban
+    const itBackupRes = await fetch(`${BASE_URL}/api/admin/security/backup-now`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${itLogin.token}`,
+        'X-Forwarded-For': itIp,
+        'X-Device-Fingerprint': itFp,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(itBackupRes.status, 403);
+
+    const itBanUnlock = await fetch(`${BASE_URL}/api/admin/security/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${itLogin.token}`,
+        'X-Forwarded-For': itIp,
+        'X-Device-Fingerprint': itFp,
+      },
+      body: JSON.stringify({ key: 'ban:10.10.0.250' }),
+    });
+    assert.equal(itBanUnlock.status, 403);
+
+    // IT Support CAN search the Document Vault by name/query
+    const itDocsRes = await fetch(`${BASE_URL}/api/documents?q=police`, {
+      headers: { Authorization: `Bearer ${itLogin.token}`, 'X-Forwarded-For': itIp, 'X-Device-Fingerprint': itFp },
+    });
+    assert.equal(itDocsRes.status, 200);
+    const itDocs = await itDocsRes.json();
+    assert.equal(itDocs.ok, true);
+    assert.ok(itDocs.documents.some((d) => d.id === 'doc_police_evidence_001'));
+
+    // Sales agent CANNOT list the full Document Vault (403)
+    const salesLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.92', 'X-Device-Fingerprint': 'sales_vault_fp' },
+      body: JSON.stringify({ identifier: 'sales2', password: 'PrivateSales2026!' }),
+    }).then((r) => r.json());
+    const salesDocsRes = await fetch(`${BASE_URL}/api/documents`, {
+      headers: { Authorization: `Bearer ${salesLogin.token}`, 'X-Forwarded-For': '10.10.0.92', 'X-Device-Fingerprint': 'sales_vault_fp' },
+    });
+    assert.equal(salesDocsRes.status, 403);
+  });
 });

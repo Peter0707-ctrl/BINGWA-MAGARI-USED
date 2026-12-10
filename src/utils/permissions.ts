@@ -96,6 +96,8 @@ export function canAccessPage(
     case 'it_accounts':
     case 'it_roles':
       return hasPermission('manage_it_assets');
+    case 'document_vault':
+      return isBoss || currentRole?.id === 'role-it' || hasPermission('manage_it_assets');
     case 'settings':
       return hasPermission('manage_office_settings');
     case 'client_care':

@@ -17,6 +17,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { NidaInput } from '../components/NidaInput';
 import { StatusBadge } from '../components/StatusBadge';
 import { VaultImage } from '../components/VaultImage';
 import { useApp } from '../context/AppContext';
@@ -43,6 +44,7 @@ import {
   getLocalTodayIso,
 } from '../utils/formatters';
 import { logError } from '../utils/logger';
+import { validateTanzanianNida } from '../utils/validation';
 
 export function SalesLipaPolepolePage() {
   const {
@@ -203,14 +205,26 @@ export function SalesLipaPolepolePage() {
       return;
     }
 
-    if (
-      paymentType === 'Lipa Polepole' &&
-      (!guarantorName.trim() || !customerNida.trim())
-    ) {
+    if (paymentType === 'Lipa Polepole' && !guarantorName.trim()) {
       notify({
         title: 'Lipa Polepole Requirements',
-        message: 'Enter Client NIDA and guarantor name for Lipa Polepole contracts.',
+        message: 'Enter guarantor name for Lipa Polepole contracts.',
         tone: 'warning',
+      });
+      return;
+    }
+
+    // Strict 20-digit Tanzanian NIDA validation (required for Lipa Polepole, and validated whenever entered for Cash)
+    const nidaCheck = validateTanzanianNida(
+      customerNida,
+      'Customer NIDA Number',
+      paymentType === 'Lipa Polepole'
+    );
+    if (!nidaCheck.ok) {
+      notify({
+        title: 'Invalid NIDA Number',
+        message: nidaCheck.reason || 'NIDA must be exactly 20 digits (XXXXXXXX-XXXXX-XXXXX-XX).',
+        tone: 'danger',
       });
       return;
     }
@@ -230,7 +244,7 @@ export function SalesLipaPolepolePage() {
       vehicleId: effectiveVehicleId,
       customerName,
       customerPhone,
-      customerNida: customerNida.trim() || 'NIDA-PENDING',
+      customerNida: nidaCheck.formatted || 'NIDA-PENDING',
       paymentType,
       paymentFrequency: paymentType === 'Lipa Polepole' ? paymentFrequency : undefined,
       totalPriceTzs: Number(totalPriceTzs) || 0,
@@ -823,14 +837,15 @@ export function SalesLipaPolepolePage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-[#334155] mb-1">
-                    Customer NIDA / TIN Number
+                    Customer NIDA Number (20 Digits){paymentType === 'Lipa Polepole' ? ' *' : ''}
                   </label>
-                  <input
-                    type="text"
+                  <NidaInput
                     value={customerNida}
-                    onChange={(e) => setCustomerNida(e.target.value)}
-                    placeholder="1990XXXX-XXXXX-XXXXX-XX"
-                    className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] text-sm focus:border-[#22C55E] focus:outline-none"
+                    onChange={setCustomerNida}
+                    placeholder="19900101-12345-00001-23"
+                    required={paymentType === 'Lipa Polepole'}
+                    compact={false}
+                    label="Customer NIDA Number"
                   />
                 </div>
                 <div>

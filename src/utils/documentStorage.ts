@@ -429,9 +429,9 @@ async function compressImageBlob(
       return candidates[0];
     };
 
-    let best = await tryEncode(0.8);
+    let best = await tryEncode(0.86);
     if (best && best.size > targetMaxBytes) {
-      const secondPass = await tryEncode(0.66);
+      const secondPass = await tryEncode(0.78);
       if (secondPass && secondPass.size < best.size) {
         best = secondPass;
       }
@@ -469,8 +469,8 @@ export async function compressAndStoreDocument(
   const fileName =
     options?.fileName || (file instanceof File ? file.name : 'document');
   const originalBytes = file.size;
-  const maxDim = options?.maxDimension ?? 1600;
-  const targetMax = options?.targetMaxBytes ?? 300 * 1024;
+  const maxDim = options?.maxDimension ?? 1800;
+  const targetMax = options?.targetMaxBytes ?? 500 * 1024;
   const detectedMime = file.type || getDocMimeFromRef(undefined, fileName);
 
   // 1. Optimize Images (high-clarity document compression) OR keep PDF/docs 100% lossless

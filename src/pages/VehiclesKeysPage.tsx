@@ -18,6 +18,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { NidaInput } from '../components/NidaInput';
 import { StatusBadge } from '../components/StatusBadge';
 import { VaultImage } from '../components/VaultImage';
 import { useApp } from '../context/AppContext';
@@ -40,6 +41,11 @@ import {
   getLocalTodayIso,
 } from '../utils/formatters';
 import { logError } from '../utils/logger';
+import {
+  formatTinInput,
+  validateTanzanianNida,
+  validateTanzanianTin,
+} from '../utils/validation';
 
 export function VehiclesKeysPage() {
   const {
@@ -314,6 +320,33 @@ export function VehiclesKeysPage() {
       });
       return;
     }
+    const sellerNidaCheck = validateTanzanianNida(lbSellerNida, 'Seller NIDA Number', true);
+    if (!sellerNidaCheck.ok) {
+      notify({
+        title: 'Invalid Seller NIDA',
+        message: sellerNidaCheck.reason || 'Seller NIDA must be exactly 20 digits.',
+        tone: 'danger',
+      });
+      return;
+    }
+    const sellerTinCheck = validateTanzanianTin(lbSellerTin, 'Seller TRA TIN', false);
+    if (!sellerTinCheck.ok) {
+      notify({
+        title: 'Invalid Seller TIN',
+        message: sellerTinCheck.reason || 'Seller TIN must be exactly 9 digits.',
+        tone: 'danger',
+      });
+      return;
+    }
+    const witnessNidaCheck = validateTanzanianNida(lbWitness1Nida, 'Witness 1 NIDA', false);
+    if (!witnessNidaCheck.ok) {
+      notify({
+        title: 'Invalid Witness 1 NIDA',
+        message: witnessNidaCheck.reason || 'Witness 1 NIDA must be 20 digits if provided.',
+        tone: 'danger',
+      });
+      return;
+    }
     if (!lbAllSafe) {
       notify({
         title: 'Ownership Verification Incomplete',
@@ -325,12 +358,12 @@ export function VehiclesKeysPage() {
     const verification: LocalPurchaseVerification = {
       sellerFullName: lbSellerName.trim(),
       sellerPhone: lbSellerPhone.trim(),
-      sellerNida: lbSellerNida.trim(),
-      sellerTin: lbSellerTin.trim() || undefined,
+      sellerNida: sellerNidaCheck.formatted,
+      sellerTin: sellerTinCheck.formatted || undefined,
       sellerAddress: lbSellerAddress.trim(),
       witness1Name: lbWitness1Name.trim(),
       witness1Phone: lbWitness1Phone.trim(),
-      witness1Nida: lbWitness1Nida.trim() || undefined,
+      witness1Nida: witnessNidaCheck.formatted || undefined,
       witness2Name: lbWitness2Name.trim() || undefined,
       witness2Phone: lbWitness2Phone.trim() || undefined,
       ...lbChecks,
@@ -1920,20 +1953,21 @@ export function VehiclesKeysPage() {
                     placeholder="Seller Phone (+255...)*"
                     className="px-3 py-2 rounded-lg border border-[#CBD5E1] bg-white text-xs"
                   />
-                  <input
+                  <NidaInput
                     required
-                    type="text"
                     value={lbSellerNida}
-                    onChange={(e) => setLbSellerNida(e.target.value)}
-                    placeholder="Seller NIDA Number (20 digits)*"
-                    className="px-3 py-2 rounded-lg border border-[#CBD5E1] bg-white text-xs"
+                    onChange={setLbSellerNida}
+                    placeholder="Seller NIDA (20 digits)*"
+                    label="Seller NIDA Number"
                   />
                   <input
                     type="text"
+                    inputMode="numeric"
+                    maxLength={11}
                     value={lbSellerTin}
-                    onChange={(e) => setLbSellerTin(e.target.value)}
-                    placeholder="Seller TRA TIN (Optional)"
-                    className="px-3 py-2 rounded-lg border border-[#CBD5E1] bg-white text-xs"
+                    onChange={(e) => setLbSellerTin(formatTinInput(e.target.value))}
+                    placeholder="Seller TRA TIN (9 digits, Optional)"
+                    className="px-3 py-2 rounded-lg border border-[#CBD5E1] bg-white text-xs font-mono"
                   />
                   <input
                     required

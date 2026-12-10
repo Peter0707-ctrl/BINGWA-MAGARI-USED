@@ -530,6 +530,54 @@ export function createStorageEngine({
     return out;
   }
 
+  async function listDocuments(limit = 500) {
+    const safeLimit = Math.max(1, Math.min(2000, Number(limit) || 500));
+    if (usePostgres && pool) {
+      const res = await pool.query(
+        `SELECT id, file_name, mime_type, encoding,
+                original_size_bytes, stored_size_bytes, sha256_hex, uploaded_by_staff_id, saved_at
+         FROM bingwa_documents ORDER BY saved_at DESC LIMIT $1`,
+        [safeLimit]
+      );
+      return res.rows.map((r) => ({
+        id: r.id,
+        fileName: r.file_name,
+        mimeType: r.mime_type,
+        encoding: r.encoding === 'gzip' ? 'gzip' : 'raw',
+        originalSizeBytes: Number(r.original_size_bytes) || 0,
+        storedSizeBytes: Number(r.stored_size_bytes) || 0,
+        sha256Hex: r.sha256_hex,
+        uploadedByStaffId: r.uploaded_by_staff_id,
+        savedAt: r.saved_at instanceof Date ? r.saved_at.toISOString() : String(r.saved_at),
+      }));
+    }
+    if (!fs.existsSync(docsDir)) return [];
+    const items = [];
+    for (const file of fs.readdirSync(docsDir)) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(docsDir, file), 'utf8'));
+        if (parsed?.id) {
+          items.push({
+            id: parsed.id,
+            fileName: parsed.fileName || 'document',
+            mimeType: parsed.mimeType || 'application/octet-stream',
+            encoding: parsed.encoding === 'gzip' ? 'gzip' : 'raw',
+            originalSizeBytes: Number(parsed.originalSizeBytes) || 0,
+            storedSizeBytes: Number(parsed.storedSizeBytes) || 0,
+            sha256Hex: parsed.sha256Hex || '',
+            uploadedByStaffId: parsed.uploadedByStaffId || 'system',
+            savedAt: parsed.savedAt || '',
+          });
+        }
+      } catch {
+        // Skip unreadable file
+      }
+    }
+    items.sort((a, b) => String(b.savedAt).localeCompare(String(a.savedAt)));
+    return items.slice(0, safeLimit);
+  }
+
   async function countDocuments() {
     if (usePostgres && pool) {
       const res = await pool.query('SELECT COUNT(*)::int AS cnt FROM bingwa_documents');
@@ -939,6 +987,7 @@ export function createStorageEngine({
     saveState,
     saveDocument,
     getDocument,
+    listDocuments,
     exportAllDocuments,
     countDocuments,
     saveInvoice,

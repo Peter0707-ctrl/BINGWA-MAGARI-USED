@@ -629,4 +629,5 @@ export type ActivePage =
   | 'it'
   | 'it_accounts'
   | 'it_roles'
+  | 'document_vault'
   | 'settings';

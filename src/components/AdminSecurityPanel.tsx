@@ -71,8 +71,9 @@ export function AdminSecurityPanel() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const isBoss = currentRole?.id === 'role-boss';
   const isAdmin =
-    currentRole?.id === 'role-boss' ||
+    isBoss ||
     currentRole?.id === 'role-it' ||
     hasPermission('manage_it_assets');
 
@@ -198,23 +199,27 @@ export function AdminSecurityPanel() {
           <Shield className="w-4 h-4 text-[#16A34A]" />
           <div>
             <h2 className="text-sm font-semibold text-[#0F172A]">
-              Access Control, Unlock &amp; Backup Center
+              {isBoss ? 'Access Control, Unlock & Backup Center' : 'Staff Account Unlock & 2FA Recovery'}
             </h2>
             <p className="text-xs text-[#64748B]">
-              Unlock staff accounts after failed sign-ins, trigger server backups, and review security events.
+              {isBoss
+                ? 'Unlock staff accounts after failed sign-ins, trigger server backups, and review security events.'
+                : 'Unlock locked staff accounts and devices after failed sign-ins, or reset lost staff 2FA authenticators.'}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={busyAction === 'backup'}
-            onClick={() => void handleBackupNow()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] text-xs font-semibold cursor-pointer"
-          >
-            <CloudUpload className="w-3.5 h-3.5" />
-            {busyAction === 'backup' ? 'Saving...' : 'Run Server Backup'}
-          </button>
+          {isBoss && (
+            <button
+              type="button"
+              disabled={busyAction === 'backup'}
+              onClick={() => void handleBackupNow()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] text-xs font-semibold cursor-pointer"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              {busyAction === 'backup' ? 'Saving...' : 'Run Server Backup'}
+            </button>
+          )}
           <button
             type="button"
             disabled={loading}
@@ -236,15 +241,19 @@ export function AdminSecurityPanel() {
       {status && (
         <>
           {/* Quick Status Indicators */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className={`grid grid-cols-1 ${isBoss ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
             <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
-              <p className="text-[11px] text-[#64748B] font-medium">Locked Entries</p>
+              <p className="text-[11px] text-[#64748B] font-medium">
+                {isBoss ? 'Locked Entries' : 'Locked Staff Accounts'}
+              </p>
               <p className="text-lg font-bold text-[#0F172A] tabular-nums mt-0.5">
                 {status.activeLockouts.length}
               </p>
               <p className="text-[11px] text-[#64748B] mt-0.5">
                 {status.activeLockouts.length === 0
-                  ? 'No accounts or IPs currently locked'
+                  ? isBoss
+                    ? 'No accounts or IPs currently locked'
+                    : 'No staff accounts currently locked'
                   : 'Click Unlock below to restore immediate access'}
               </p>
             </div>
@@ -259,17 +268,19 @@ export function AdminSecurityPanel() {
               </p>
             </div>
 
-            <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
-              <p className="text-[11px] text-[#64748B] font-medium">Latest Server Backup</p>
-              <p className="text-xs font-bold text-[#0F172A] mt-1 truncate">
-                {status.lastBackup ? status.lastBackup.backupFile : 'No manual backup run yet'}
-              </p>
-              <p className="text-[11px] text-[#64748B] mt-0.5">
-                {status.offsiteBackupConfigured
-                  ? 'Off-site cloud copy connected'
-                  : 'Stored on server disk (off-site ready)'}
-              </p>
-            </div>
+            {isBoss && (
+              <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
+                <p className="text-[11px] text-[#64748B] font-medium">Latest Server Backup</p>
+                <p className="text-xs font-bold text-[#0F172A] mt-1 truncate">
+                  {status.lastBackup ? status.lastBackup.backupFile : 'No manual backup run yet'}
+                </p>
+                <p className="text-[11px] text-[#64748B] mt-0.5">
+                  {status.offsiteBackupConfigured
+                    ? 'Off-site cloud copy connected'
+                    : 'Stored on server disk (off-site ready)'}
+                </p>
+              </div>
+            )}
           </div>
 
           {/* Active Lockouts & Immediate Unlock */}
@@ -278,7 +289,7 @@ export function AdminSecurityPanel() {
               <div className="flex items-center gap-1.5">
                 <ShieldAlert className="w-4 h-4 text-[#D97706]" />
                 <h3 className="text-xs font-semibold text-[#0F172A]">
-                  Locked Accounts, Devices &amp; IPs
+                  {isBoss ? 'Locked Accounts, Devices & IPs' : 'Locked Staff Accounts & Devices'}
                 </h3>
               </div>
               {status.activeLockouts.length > 0 && (
@@ -289,7 +300,7 @@ export function AdminSecurityPanel() {
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#DCFCE7] hover:bg-[#BBF7D0] text-[#14532D] text-[11px] font-semibold cursor-pointer"
                 >
                   <LockOpen className="w-3 h-3" />
-                  Unlock All
+                  {isBoss ? 'Unlock All' : 'Unlock All Staff'}
                 </button>
               )}
             </div>
@@ -297,7 +308,11 @@ export function AdminSecurityPanel() {
             {status.activeLockouts.length === 0 ? (
               <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-3.5 py-2.5 flex items-center gap-2 text-xs text-[#166534]">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>All clear — no staff accounts or office IPs are locked right now.</span>
+                <span>
+                  {isBoss
+                    ? 'All clear — no staff accounts or office IPs are locked right now.'
+                    : 'All clear — no staff accounts are locked right now.'}
+                </span>
               </div>
             ) : (
               <div className="space-y-2">
@@ -370,7 +385,9 @@ export function AdminSecurityPanel() {
           {/* Recent Security Events */}
           {status.recentAudit.length > 0 && (
             <div className="space-y-2">
-              <h3 className="text-xs font-semibold text-[#0F172A]">Recent Access &amp; Security Log</h3>
+              <h3 className="text-xs font-semibold text-[#0F172A]">
+                {isBoss ? 'Recent Access & Security Log' : 'Recent Staff Sign-In & Reset Activity'}
+              </h3>
               <div className="max-h-52 overflow-y-auto rounded-xl border border-[#E2E8F0] divide-y divide-[#F1F5F9]">
                 {status.recentAudit.slice(0, 15).map((ev, idx) => (
                   <div

@@ -2638,6 +2638,162 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Boss & IT Support Searchable Document Vault Index (search by name, date, uploader, customer, vehicle, NIDA)
+    if (pathname === '/api/documents' && req.method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok) {
+        sendJson(req, res, auth.status, { ok: false, error: auth.error });
+        return;
+      }
+      if (!isSecurityAdmin(auth)) {
+        sendJson(req, res, 403, {
+          ok: false,
+          error: 'Only Director / Boss and IT Support can search the full Document Vault.',
+        });
+        return;
+      }
+      const db = auth.db || readDb();
+      const data = getDbData(db) || {};
+      const staffList = getStaffList(db);
+      const staffById = new Map(staffList.map((s) => [s.id, s]));
+      const roleById = new Map(
+        (Array.isArray(data.roles) ? data.roles : []).map((r) => [r.id, r.name])
+      );
+      const vehicleById = new Map(
+        (Array.isArray(data.vehicles) ? data.vehicles : []).map((v) => [v.id, v])
+      );
+
+      // Build reverse index: docId -> { category, linkedRecord, nidaNumber }
+      const refIndex = new Map();
+      const registerRef = (rawRef, category, linkedRecord, nidaNumber) => {
+        if (!rawRef || typeof rawRef !== 'string' || !rawRef.startsWith('idb-doc://')) return;
+        const body = rawRef.slice('idb-doc://'.length);
+        const qIdx = body.indexOf('?');
+        const docId = (qIdx === -1 ? body : body.slice(0, qIdx)).trim();
+        if (!docId || refIndex.has(docId)) return;
+        refIndex.set(docId, { category, linkedRecord, nidaNumber: nidaNumber || '' });
+      };
+
+      for (const s of Array.isArray(data.sales) ? data.sales : []) {
+        const veh = vehicleById.get(s.vehicleId);
+        const vehLabel = veh ? `${veh.makeModel}${veh.regNumber ? ` (${veh.regNumber})` : ''}` : '';
+        const label = [s.customerName, vehLabel].filter(Boolean).join(' • ');
+        registerRef(s.nidaFileDataUrl, 'Client NIDA', label, s.customerNida);
+        registerRef(s.receiptFileDataUrl, 'Sale Receipt', label, s.customerNida);
+        registerRef(s.contractFileDataUrl, 'Sale Contract', label, s.customerNida);
+        registerRef(s.regCardFileDataUrl, 'Vehicle Reg Card', label, s.customerNida);
+        for (const p of Array.isArray(s.payments) ? s.payments : []) {
+          registerRef(p.receiptFileDataUrl, 'Installment Receipt', `${label} (${p.date || ''})`, s.customerNida);
+        }
+      }
+
+      for (const d of Array.isArray(data.dealFiles) ? data.dealFiles : []) {
+        const label = [d.clientName, d.vehicleTitle].filter(Boolean).join(' • ');
+        registerRef(d.nidaFileDataUrl, d.dealKind === 'buy_in' ? 'Seller NIDA' : 'Client NIDA', label, d.customerNida);
+        registerRef(d.receiptFileDataUrl, 'Payment Receipt', label, d.customerNida);
+        registerRef(d.contractFileDataUrl, 'Signed Contract', label, d.customerNida);
+        registerRef(d.regCardFileDataUrl, 'Vehicle Reg Card', label, d.customerNida);
+        if (d.buyInVerification) {
+          registerRef(d.buyInVerification.sellerIdFileDataUrl, 'Seller NIDA', label, d.buyInVerification.sellerNida);
+          registerRef(d.buyInVerification.regCardFileDataUrl, 'Vehicle Reg Card', label, d.buyInVerification.sellerNida);
+          registerRef(d.buyInVerification.agreementFileDataUrl, 'Buy-In Agreement', label, d.buyInVerification.sellerNida);
+          registerRef(d.buyInVerification.policeClearanceFileDataUrl, 'Police Clearance', label, d.buyInVerification.sellerNida);
+        }
+      }
+
+      for (const v of Array.isArray(data.vehicles) ? data.vehicles : []) {
+        const label = `${v.makeModel || 'Vehicle'}${v.regNumber ? ` (${v.regNumber})` : ''}`;
+        if (v.localPurchaseVerification) {
+          const lpv = v.localPurchaseVerification;
+          registerRef(lpv.sellerIdFileDataUrl, 'Seller NIDA', `${lpv.sellerFullName || ''} • ${label}`, lpv.sellerNida);
+          registerRef(lpv.regCardFileDataUrl, 'Vehicle Reg Card', label, lpv.sellerNida);
+          registerRef(lpv.agreementFileDataUrl, 'Buy-In Agreement', label, lpv.sellerNida);
+          registerRef(lpv.policeClearanceFileDataUrl, 'Police Clearance', label, lpv.sellerNida);
+        }
+        if (Array.isArray(v.photos)) {
+          for (const photoRef of v.photos) {
+            registerRef(photoRef, 'Vehicle Photo', label, '');
+          }
+        }
+      }
+
+      for (const ex of Array.isArray(data.expenses) ? data.expenses : []) {
+        const label = `${ex.category || 'Expense'}${ex.description ? ` • ${ex.description}` : ''}`;
+        registerRef(ex.receiptFileDataUrl, 'Expense Receipt', label, '');
+      }
+
+      const rawDocs = await storage.listDocuments(1000);
+      const q = (parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
+      const uploadedByFilter = (parsedUrl.searchParams.get('uploadedBy') || '').trim();
+      const dateFrom = (parsedUrl.searchParams.get('dateFrom') || '').trim();
+      const dateTo = (parsedUrl.searchParams.get('dateTo') || '').trim();
+      const categoryFilter = (parsedUrl.searchParams.get('category') || '').trim().toLowerCase();
+
+      const enriched = rawDocs.map((doc) => {
+        const uploader = staffById.get(doc.uploadedByStaffId);
+        const linked = refIndex.get(doc.id);
+        const orig = Number(doc.originalSizeBytes) || 0;
+        const stored = Number(doc.storedSizeBytes) || 0;
+        const savedPercent = orig > 0 ? Math.max(0, Math.round(((orig - stored) / orig) * 100)) : 0;
+        return {
+          ...doc,
+          savedPercent,
+          uploadedByName:
+            uploader?.fullName ||
+            (doc.uploadedByStaffId === 'legacy_migration' ? 'Legacy Migration' : doc.uploadedByStaffId || 'System'),
+          uploadedByRole: uploader ? roleById.get(uploader.roleId) || uploader.roleId : 'System',
+          category: linked?.category || (doc.mimeType === 'application/pdf' ? 'PDF Document' : 'Archived Document'),
+          linkedRecord: linked?.linkedRecord || '',
+          nidaNumber: linked?.nidaNumber || '',
+        };
+      });
+
+      const filtered = enriched.filter((item) => {
+        if (uploadedByFilter && item.uploadedByStaffId !== uploadedByFilter) return false;
+        if (categoryFilter && categoryFilter !== 'all' && !item.category.toLowerCase().includes(categoryFilter)) {
+          return false;
+        }
+        const savedDay = String(item.savedAt || '').slice(0, 10);
+        if (dateFrom && savedDay && savedDay < dateFrom) return false;
+        if (dateTo && savedDay && savedDay > dateTo) return false;
+        if (q) {
+          const hay = [
+            item.id,
+            item.fileName,
+            item.uploadedByName,
+            item.category,
+            item.linkedRecord,
+            item.nidaNumber,
+            item.savedAt,
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const uploadersMap = new Map();
+      for (const item of enriched) {
+        if (!uploadersMap.has(item.uploadedByStaffId)) {
+          uploadersMap.set(item.uploadedByStaffId, {
+            id: item.uploadedByStaffId,
+            name: item.uploadedByName,
+          });
+        }
+      }
+
+      sendJson(req, res, 200, {
+        ok: true,
+        totalArchived: enriched.length,
+        filteredCount: filtered.length,
+        offsiteR2Enabled: getOffsiteConfig().configured,
+        uploaders: [...uploadersMap.values()],
+        documents: filtered,
+      });
+      return;
+    }
+
     if (pathname.startsWith('/api/documents/') && req.method === 'GET') {
       const auth = authenticateRequest(req);
       if (!auth.ok) {
@@ -2655,6 +2811,7 @@ const server = http.createServer(async (req, res) => {
       const ctx = buildAccessContext(db, auth.user);
       const canSeeAllDocs =
         !auth.user ||
+        isSecurityAdmin(auth) ||
         ctx.isFullAccess ||
         ctx.canSeeAllSales ||
         ctx.canManageVehicles ||
@@ -3089,7 +3246,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Admin Security Console (Director & IT Support ONLY)
+    // Admin Security Console (Director gets full security + bots + backups; IT Support gets STAFF-ONLY unlock/2FA/login activity)
     if (pathname === '/api/admin/security/status' && req.method === 'GET') {
       const auth = authenticateRequest(req);
       if (!auth.ok) {
@@ -3100,18 +3257,42 @@ const server = http.createServer(async (req, res) => {
         sendJson(req, res, 403, { ok: false, error: 'Director or IT Support access required.' });
         return;
       }
+      const bossView = !auth.user || isBossAccount(auth.user);
       const db = auth.db || readDb();
       const staffList = getStaffList(db);
-      const recentAudit = await storage.readRecentAudit(30);
+      const allLockouts = listActiveLockouts();
+      const visibleLockouts = bossView
+        ? allLockouts
+        : allLockouts.filter((entry) => entry.type === 'account' || entry.type === 'device');
+      const STAFF_AUDIT_EVENTS = new Set([
+        'LOGIN_SUCCESS',
+        'LOGIN_FAILED',
+        'LOGIN_LOCKOUT',
+        'PASSWORD_CHANGED',
+        'ADMIN_PASSWORD_RESET',
+        'ADMIN_UNLOCKED_LOCKOUT',
+        'ADMIN_UNLOCKED_ALL_LOCKOUTS',
+        'ADMIN_RESET_STAFF_2FA',
+        'STAFF_CREATED',
+        'TWO_FACTOR_ENABLED',
+        'TWO_FACTOR_DISABLED',
+        'PASSWORD_RESET_REQUESTED',
+        'SESSION_IDLE_EXPIRED',
+      ]);
+      const rawAudit = await storage.readRecentAudit(bossView ? 30 : 80);
+      const recentAudit = bossView
+        ? rawAudit
+        : rawAudit.filter((ev) => STAFF_AUDIT_EVENTS.has(ev.event)).slice(0, 20);
       sendJson(req, res, 200, {
         ok: true,
-        storageEngine: storage.engineName,
-        turnstileEnabled: Boolean(TURNSTILE_SECRET_KEY),
-        encryptedBackupsEnabled: Boolean(BACKUP_ENCRYPTION_KEY),
-        offsiteBackupConfigured: getOffsiteConfig().configured,
-        webhookAlertsConfigured: Boolean((process.env.BINGWA_SECURITY_WEBHOOK_URL || '').trim()),
-        officeIpWhitelistActive: OFFICE_ALLOWED_IPS.length > 0,
-        activeLockouts: listActiveLockouts(),
+        scope: bossView ? 'boss' : 'it_staff_only',
+        storageEngine: bossView ? storage.engineName : 'managed',
+        turnstileEnabled: bossView ? Boolean(TURNSTILE_SECRET_KEY) : false,
+        encryptedBackupsEnabled: bossView ? Boolean(BACKUP_ENCRYPTION_KEY) : false,
+        offsiteBackupConfigured: bossView ? getOffsiteConfig().configured : false,
+        webhookAlertsConfigured: bossView ? Boolean((process.env.BINGWA_SECURITY_WEBHOOK_URL || '').trim()) : false,
+        officeIpWhitelistActive: bossView ? OFFICE_ALLOWED_IPS.length > 0 : false,
+        activeLockouts: visibleLockouts,
         twoFactorStaff: staffList
           .filter((s) => !isBossAccount(s) && s.status === 'Active')
           .map((s) => ({
@@ -3121,7 +3302,7 @@ const server = http.createServer(async (req, res) => {
             email: s.email,
             totpEnabled: Boolean(s.totpEnabled && s.totpSecret),
           })),
-        lastBackup: lastBackupMeta,
+        lastBackup: bossView ? lastBackupMeta : null,
         recentAudit,
       });
       return;
@@ -3137,20 +3318,39 @@ const server = http.createServer(async (req, res) => {
         sendJson(req, res, 403, { ok: false, error: 'Director or IT Support access required.' });
         return;
       }
+      const bossView = !auth.user || isBossAccount(auth.user);
       try {
         const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
         if (body?.unlockAll) {
-          storage.clearAllLockoutsAsync();
-          scannerProbeHits.clear();
+          if (bossView) {
+            storage.clearAllLockoutsAsync();
+            scannerProbeHits.clear();
+          } else {
+            // IT Support may only clear staff account/device lockouts — never bot/scanner IP bans
+            for (const key of [...lockoutStore.keys()]) {
+              if (key.startsWith('acct:') || key.startsWith('fp:')) {
+                lockoutStore.delete(key);
+                storage.deleteLockoutKeyAsync(key);
+              }
+            }
+          }
           appendSecurityAudit('ADMIN_UNLOCKED_ALL_LOCKOUTS', {
             adminId: auth.user?.id || 'api_token',
+            scope: bossView ? 'all' : 'staff_only',
             ip: clientIp,
           });
         } else if (typeof body?.key === 'string' && body.key.trim()) {
           const targetKey = body.key.trim();
+          if (!bossView && !targetKey.startsWith('acct:') && !targetKey.startsWith('fp:')) {
+            sendJson(req, res, 403, {
+              ok: false,
+              error: 'IT Support can only unlock staff account and device lockouts.',
+            });
+            return;
+          }
           lockoutStore.delete(targetKey);
           storage.deleteLockoutKeyAsync(targetKey);
-          if (targetKey.startsWith('ban:')) {
+          if (bossView && targetKey.startsWith('ban:')) {
             scannerProbeHits.delete(targetKey.slice(4));
           }
           appendSecurityAudit('ADMIN_UNLOCKED_LOCKOUT', {
@@ -3162,7 +3362,13 @@ const server = http.createServer(async (req, res) => {
           sendJson(req, res, 400, { ok: false, error: 'Specify a lockout key or unlockAll: true.' });
           return;
         }
-        sendJson(req, res, 200, { ok: true, activeLockouts: listActiveLockouts() });
+        const remaining = listActiveLockouts();
+        sendJson(req, res, 200, {
+          ok: true,
+          activeLockouts: bossView
+            ? remaining
+            : remaining.filter((entry) => entry.type === 'account' || entry.type === 'device'),
+        });
       } catch {
         sendJson(req, res, 400, { ok: false, error: 'Invalid unlock request.' });
       }
@@ -3273,10 +3479,10 @@ const server = http.createServer(async (req, res) => {
         sendJson(req, res, auth.status, { ok: false, error: auth.error });
         return;
       }
-      if (!isSecurityAdmin(auth)) {
+      if (auth.user && !isBossAccount(auth.user)) {
         sendJson(req, res, 403, {
           ok: false,
-          error: 'Only Director or IT Support may trigger server backups.',
+          error: 'Only Director / Boss may trigger server backups.',
         });
         return;
       }

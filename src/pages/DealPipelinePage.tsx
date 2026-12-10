@@ -25,6 +25,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { NidaInput } from '../components/NidaInput';
 import { VaultImage } from '../components/VaultImage';
 import { useApp } from '../context/AppContext';
 import { useNotifications } from '../context/NotificationContext';
@@ -41,6 +42,11 @@ import {
   isPdfDocRef,
   useResolvedDocumentUrl,
 } from '../utils/documentStorage';
+import {
+  formatTinInput,
+  validateTanzanianNida,
+  validateTanzanianTin,
+} from '../utils/validation';
 import {
   createId,
   formatDurationYearsMonths,
@@ -3024,24 +3030,26 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                             <label className="block text-[11px] font-semibold text-[#334155] mb-1">
                               Seller NIDA Number (20 Digits) *
                             </label>
-                            <input
-                              type="text"
+                            <NidaInput
                               value={customerNida}
-                              onChange={(e) => setCustomerNida(e.target.value)}
+                              onChange={setCustomerNida}
                               placeholder="19880512-11223-00001-21"
-                              className="w-full px-3 py-2 rounded-lg border border-[#CBD5E1] text-xs"
+                              required
+                              label="Seller NIDA Number"
                             />
                           </div>
                           <div>
                             <label className="block text-[11px] font-semibold text-[#334155] mb-1">
-                              Seller TRA TIN (Optional)
+                              Seller TRA TIN (9 Digits, Optional)
                             </label>
                             <input
                               type="text"
+                              inputMode="numeric"
+                              maxLength={11}
                               value={buySellerTin}
-                              onChange={(e) => setBuySellerTin(e.target.value)}
+                              onChange={(e) => setBuySellerTin(formatTinInput(e.target.value))}
                               placeholder="123-456-789"
-                              className="w-full px-3 py-2 rounded-lg border border-[#CBD5E1] text-xs"
+                              className="w-full px-3 py-2 rounded-lg border border-[#CBD5E1] text-xs font-mono"
                             />
                           </div>
                           <div>
@@ -3082,14 +3090,13 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                           </div>
                           <div>
                             <label className="block text-[11px] font-semibold text-[#334155] mb-1">
-                              Witness 1 NIDA (Optional)
+                              Witness 1 NIDA (20 Digits, Optional)
                             </label>
-                            <input
-                              type="text"
+                            <NidaInput
                               value={buyWitness1Nida}
-                              onChange={(e) => setBuyWitness1Nida(e.target.value)}
-                              placeholder="NIDA number"
-                              className="w-full px-3 py-2 rounded-lg border border-[#CBD5E1] text-xs"
+                              onChange={setBuyWitness1Nida}
+                              placeholder="19900101-12345-00001-23"
+                              label="Witness 1 NIDA"
                             />
                           </div>
                         </div>
@@ -3392,6 +3399,21 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                           !buyPoliceFileName
                         }
                         onClick={() => {
+                          const sellerNidaCheck = validateTanzanianNida(customerNida, 'Seller NIDA Number', true);
+                          if (!sellerNidaCheck.ok) {
+                            notify({ title: 'Invalid Seller NIDA', message: sellerNidaCheck.reason || 'Seller NIDA must be exactly 20 digits.', tone: 'danger' });
+                            return;
+                          }
+                          const witnessNidaCheck = validateTanzanianNida(buyWitness1Nida, 'Witness 1 NIDA', false);
+                          if (!witnessNidaCheck.ok) {
+                            notify({ title: 'Invalid Witness 1 NIDA', message: witnessNidaCheck.reason || 'Witness 1 NIDA must be 20 digits if provided.', tone: 'danger' });
+                            return;
+                          }
+                          const tinCheck = validateTanzanianTin(buySellerTin, 'Seller TRA TIN', false);
+                          if (!tinCheck.ok) {
+                            notify({ title: 'Invalid Seller TIN', message: tinCheck.reason || 'Seller TIN must be 9 digits.', tone: 'danger' });
+                            return;
+                          }
                           salesCloseBuyInToBoss({
                             dealId: activeDeal.id,
                             buyInArrangement,
@@ -3402,12 +3424,12 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                             verification: {
                               sellerFullName: activeDeal.clientName,
                               sellerPhone: activeDeal.clientPhone,
-                              sellerNida: customerNida.trim(),
-                              sellerTin: buySellerTin.trim() || undefined,
+                              sellerNida: sellerNidaCheck.formatted,
+                              sellerTin: tinCheck.formatted || undefined,
                               sellerAddress: buySellerAddress.trim(),
                               witness1Name: buyWitness1Name.trim(),
                               witness1Phone: buyWitness1Phone.trim(),
-                              witness1Nida: buyWitness1Nida.trim() || undefined,
+                              witness1Nida: witnessNidaCheck.formatted || undefined,
                               witness2Name: buyWitness2Name.trim() || undefined,
                               witness2Phone: buyWitness2Phone.trim() || undefined,
                               originalRegCardVerified: buyCheckRegCard,
@@ -3651,14 +3673,14 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                       )}
                       <div>
                         <label className="block text-[11px] font-semibold text-[#334155] mb-1">
-                          Client NIDA Number *
+                          Client NIDA Number (20 Digits) *
                         </label>
-                        <input
-                          type="text"
+                        <NidaInput
                           value={customerNida}
-                          onChange={(e) => setCustomerNida(e.target.value)}
+                          onChange={setCustomerNida}
                           placeholder="19900101-12345-00001-12"
-                          className="w-full px-3 py-2 rounded-lg border border-[#CBD5E1] text-xs"
+                          required
+                          label="Client NIDA Number"
                         />
                       </div>
                       {paymentType === 'Cash' && (
@@ -3816,6 +3838,15 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                       (paymentType === 'Lipa Polepole' && Number(depositPaid) < 0)
                     }
                     onClick={() => {
+                      const clientNidaCheck = validateTanzanianNida(customerNida, 'Client NIDA Number', true);
+                      if (!clientNidaCheck.ok) {
+                        notify({
+                          title: 'Invalid Client NIDA',
+                          message: clientNidaCheck.reason || 'Client NIDA must be exactly 20 digits.',
+                          tone: 'danger',
+                        });
+                        return;
+                      }
                       const isLipa = paymentType === 'Lipa Polepole';
                       salesCloseDealToAccountant({
                         dealId: activeDeal.id,
@@ -3836,7 +3867,7 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                         receiptFileName: isLipa ? '' : receiptFileName,
                         receiptFileDataUrl: isLipa ? undefined : receiptFileDataUrl,
                         receiptAmountVerified: receiptVerified,
-                        customerNida,
+                        customerNida: clientNidaCheck.formatted,
                         nidaFileName,
                         nidaFileDataUrl,
                         contractFileName,
