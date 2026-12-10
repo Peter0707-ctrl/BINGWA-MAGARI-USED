@@ -10,6 +10,8 @@ import {
   ClipboardCheck,
   Copy,
   CreditCard,
+  Eye,
+  EyeOff,
   FileText,
   KeyRound,
   LayoutDashboard,
@@ -106,6 +108,10 @@ export function AppLayout({
   const [curPw, setCurPw] = useState('');
   const [nextPw, setNextPw] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
+  const [showCurPw, setShowCurPw] = useState(false);
+  const [showNextPw, setShowNextPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
+  const [showTfaDisablePw, setShowTfaDisablePw] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSaving, setPwSaving] = useState(false);
 
@@ -555,6 +561,10 @@ export function AppLayout({
                   setTfaSetup(null);
                   setTfaError(null);
                   setShowDisable2fa(false);
+                  setShowCurPw(false);
+                  setShowNextPw(false);
+                  setShowConfirmPw(false);
+                  setShowTfaDisablePw(false);
                 }}
                 className="p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
               >
@@ -571,45 +581,84 @@ export function AppLayout({
                 <label className="block text-xs font-semibold text-[#334155] mb-1">
                   Current Password *
                 </label>
-                <input
-                  required
-                  type="password"
-                  autoComplete="current-password"
-                  value={curPw}
-                  onChange={(e) => setCurPw(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#22C55E] focus:outline-none"
-                />
+                <div className="relative">
+                  <input
+                    required
+                    type={showCurPw ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={curPw}
+                    onChange={(e) => setCurPw(e.target.value)}
+                    className="w-full pl-3 pr-10 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#22C55E] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurPw((prev) => !prev)}
+                    aria-label={showCurPw ? 'Hide current password' : 'Show current password'}
+                    title={showCurPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                  >
+                    {showCurPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#334155] mb-1">
                   New Password (Min 8 chars, letters + digits) *
                 </label>
-                <input
-                  required
-                  type="password"
-                  autoComplete="new-password"
-                  value={nextPw}
-                  onChange={(e) => setNextPw(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#22C55E] focus:outline-none"
-                />
+                <div className="relative">
+                  <input
+                    required
+                    type={showNextPw ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={nextPw}
+                    onChange={(e) => setNextPw(e.target.value)}
+                    className="w-full pl-3 pr-10 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#22C55E] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNextPw((prev) => !prev)}
+                    aria-label={showNextPw ? 'Hide new password' : 'Show new password'}
+                    title={showNextPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                  >
+                    {showNextPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#334155] mb-1">
                   Confirm New Password *
                 </label>
-                <input
-                  required
-                  type="password"
-                  autoComplete="new-password"
-                  value={confirmPw}
-                  onChange={(e) => setConfirmPw(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#22C55E] focus:outline-none"
-                />
+                <div className="relative">
+                  <input
+                    required
+                    type={showConfirmPw ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={confirmPw}
+                    onChange={(e) => setConfirmPw(e.target.value)}
+                    className="w-full pl-3 pr-10 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#22C55E] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPw((prev) => !prev)}
+                    aria-label={showConfirmPw ? 'Hide confirm password' : 'Show confirm password'}
+                    title={showConfirmPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                  >
+                    {showConfirmPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setPwModalOpen(false)}
+                  onClick={() => {
+                    setPwModalOpen(false);
+                    setShowCurPw(false);
+                    setShowNextPw(false);
+                    setShowConfirmPw(false);
+                    setShowTfaDisablePw(false);
+                  }}
                   className="px-4 py-2 rounded-xl bg-white border border-[#E2E8F0] text-xs font-semibold text-[#475569] cursor-pointer"
                 >
                   Cancel
@@ -771,14 +820,25 @@ export function AppLayout({
 
                 {currentUser?.totpEnabled && showDisable2fa && (
                   <form onSubmit={(e) => void handleDisable2fa(e)} className="space-y-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] p-3">
-                    <input
-                      required
-                      type="password"
-                      value={tfaDisablePw}
-                      onChange={(e) => setTfaDisablePw(e.target.value)}
-                      placeholder="Current password"
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#CBD5E1] text-xs"
-                    />
+                    <div className="relative">
+                      <input
+                        required
+                        type={showTfaDisablePw ? 'text' : 'password'}
+                        value={tfaDisablePw}
+                        onChange={(e) => setTfaDisablePw(e.target.value)}
+                        placeholder="Current password"
+                        className="w-full pl-3 pr-10 py-2 rounded-xl bg-white border border-[#CBD5E1] text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowTfaDisablePw((prev) => !prev)}
+                        aria-label={showTfaDisablePw ? 'Hide password' : 'Show password'}
+                        title={showTfaDisablePw ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                      >
+                        {showTfaDisablePw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                     <input
                       required
                       type="text"

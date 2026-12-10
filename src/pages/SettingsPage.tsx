@@ -6,6 +6,8 @@ import {
   CloudUpload,
   Database,
   Download,
+  Eye,
+  EyeOff,
   HardDrive,
   RotateCcw,
   Shield,
@@ -62,6 +64,8 @@ export function SettingsPage() {
       : ''
   );
   const [apiToken, setApiToken] = useState('');
+  const [showApiToken, setShowApiToken] = useState(false);
+  const [showResetPassword, setShowResetPassword] = useState(false);
   const [syncing, setSyncing] = useState<'push' | 'pull' | null>(null);
   const [syncStatusMsg, setSyncStatusMsg] = useState<string | null>(null);
   const [exportingBackup, setExportingBackup] = useState(false);
@@ -532,13 +536,24 @@ export function SettingsPage() {
             placeholder="http://localhost:4000"
             className="sm:col-span-5 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-xs focus:border-[#22C55E] focus:outline-none"
           />
-          <input
-            type="password"
-            value={apiToken}
-            onChange={(e) => setApiToken(e.target.value)}
-            placeholder="Server API Token (optional)"
-            className="sm:col-span-3 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-xs focus:border-[#22C55E] focus:outline-none"
-          />
+          <div className="relative sm:col-span-3">
+            <input
+              type={showApiToken ? 'text' : 'password'}
+              value={apiToken}
+              onChange={(e) => setApiToken(e.target.value)}
+              placeholder="Server API Token (optional)"
+              className="w-full pl-3 pr-9 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-xs focus:border-[#22C55E] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => setShowApiToken((prev) => !prev)}
+              aria-label={showApiToken ? 'Hide API token' : 'Show API token'}
+              title={showApiToken ? 'Hide API token' : 'Show API token'}
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+            >
+              {showApiToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            </button>
+          </div>
           <button
             type="button"
             disabled={syncing !== null}
@@ -629,14 +644,25 @@ export function SettingsPage() {
                   <label className="block text-[11px] font-semibold text-[#334155] mb-1">
                     Confirm Your Password *
                   </label>
-                  <input
-                    type="password"
-                    autoComplete="current-password"
-                    value={resetPassword}
-                    onChange={(e) => setResetPassword(e.target.value)}
-                    placeholder="Enter your current account password"
-                    className="w-full px-3 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#EF4444] focus:outline-none"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showResetPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={resetPassword}
+                      onChange={(e) => setResetPassword(e.target.value)}
+                      placeholder="Enter your current account password"
+                      className="w-full pl-3 pr-10 py-2 rounded-xl border border-[#CBD5E1] text-xs focus:border-[#EF4444] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowResetPassword((prev) => !prev)}
+                      aria-label={showResetPassword ? 'Hide password' : 'Show password'}
+                      title={showResetPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                    >
+                      {showResetPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
               </div>
               <div className="flex justify-end gap-2">
