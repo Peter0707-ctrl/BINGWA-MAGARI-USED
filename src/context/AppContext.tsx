@@ -1818,6 +1818,53 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return { ok: false, message: pwCheck.reason || 'Choose a stronger password.' };
       }
       try {
+        // Server-backed mode: verify & update password directly on the server (since passwordHash is intentionally stripped from browser state)
+        if (serverInitialized || Boolean(getStoredServerToken())) {
+          const res = await apiRequest<{
+            ok?: boolean;
+            message?: string;
+            revision?: number;
+            activityLog?: ActivityLog;
+          }>('', '/api/auth/change-password', {
+            method: 'POST',
+            body: { currentPassword, newPassword: newPassword.trim() },
+            timeoutMs: 12_000,
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              message: res.error || 'Current password is incorrect.',
+            };
+          }
+          if (typeof res.data?.revision === 'number') {
+            serverRevisionRef.current = res.data.revision;
+          }
+          skipNextAutoPushRef.current = true;
+          const serverLog = res.data?.activityLog;
+          setState((prev) => ({
+            ...prev,
+            staff: prev.staff.map((s) =>
+              s.id === currentUser.id
+                ? {
+                    ...s,
+                    hasPassword: true,
+                    pin: undefined,
+                    mustChangePassword: false,
+                  }
+                : s
+            ),
+            activityLogs: serverLog ? [serverLog, ...prev.activityLogs] : prev.activityLogs,
+          }));
+          notify({
+            title: 'Password Updated',
+            message: 'Your new private password has been saved.',
+            tone: 'success',
+            recordInHistory: false,
+          });
+          return { ok: true, message: res.data?.message || 'Password updated successfully.' };
+        }
+
+        // Pure local offline fallback (no backend server)
         const check = await verifyPassword(currentPassword, currentUser.passwordHash, currentUser.pin);
         if (!check.valid) {
           return { ok: false, message: 'Current password is incorrect.' };
@@ -1857,7 +1904,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return { ok: false, message: 'Could not update password. Please try again.' };
       }
     },
-    [appendActivity, currentUser, notify]
+    [appendActivity, currentUser, notify, serverInitialized]
   );
 
   const requestPasswordReset = useCallback(
@@ -2059,7 +2106,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!currentUser || currentUser.roleId === 'role-boss' || currentUser.isPrimaryDirector) {
         return { ok: false, message: 'Two-factor authentication is not used on Director accounts.' };
       }
-      const res = await apiRequest<{ ok?: boolean; recoveryCodes?: string[] }>(
+      const res = await apiRequest<{ ok?: boolean; recoveryCodes?: string[]; revision?: number }>(
         '',
         '/api/auth/2fa/enable',
         { method: 'POST', body: { setupToken, code } }
@@ -2067,6 +2114,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!res.ok) {
         return { ok: false, message: res.error || 'Invalid authenticator code.' };
       }
+      if (typeof res.data?.revision === 'number') {
+        serverRevisionRef.current = res.data.revision;
+      }
+      skipNextAutoPushRef.current = true;
       setState((prev) => ({
         ...prev,
         staff: prev.staff.map((s) =>
@@ -2087,13 +2138,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const disableTwoFactor = useCallback(
     async (password: string, code: string) => {
       if (!currentUser) return { ok: false, message: 'Not signed in.' };
-      const res = await apiRequest<{ ok?: boolean }>('', '/api/auth/2fa/disable', {
+      const res = await apiRequest<{ ok?: boolean; revision?: number }>('', '/api/auth/2fa/disable', {
         method: 'POST',
         body: { password, code },
       });
       if (!res.ok) {
         return { ok: false, message: res.error || 'Could not disable 2FA.' };
       }
+      if (typeof res.data?.revision === 'number') {
+        serverRevisionRef.current = res.data.revision;
+      }
+      skipNextAutoPushRef.current = true;
       setState((prev) => ({
         ...prev,
         staff: prev.staff.map((s) =>
@@ -6463,13 +6518,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!currentUser || (!hasPermission('manage_office_settings') && currentRole?.id !== 'role-boss')) {
         return { ok: false, message: 'Only Director or IT Support can perform a factory reset.' };
       }
-      const check = await verifyPassword(
-        directorPassword,
-        currentUser.passwordHash,
-        currentUser.pin
-      );
-      if (!check.valid) {
-        return { ok: false, message: 'Password confirmation failed. Workspace was not reset.' };
+      if (serverInitialized || Boolean(getStoredServerToken())) {
+        const verifyRes = await apiRequest<{ ok?: boolean }>('', '/api/auth/verify-password', {
+          method: 'POST',
+          body: { password: directorPassword },
+          timeoutMs: 10_000,
+        });
+        if (!verifyRes.ok) {
+          return {
+            ok: false,
+            message: verifyRes.error || 'Password confirmation failed. Workspace was not reset.',
+          };
+        }
+      } else {
+        const check = await verifyPassword(
+          directorPassword,
+          currentUser.passwordHash,
+          currentUser.pin
+        );
+        if (!check.valid) {
+          return { ok: false, message: 'Password confirmation failed. Workspace was not reset.' };
+        }
       }
 
       const empty = createEmptyDataset();
@@ -6497,7 +6566,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       });
       return { ok: true, message: 'Workspace reset complete.' };
     },
-    [currentRole?.id, currentUser, hasPermission, notify, seedNotifications]
+    [currentRole?.id, currentUser, hasPermission, notify, seedNotifications, serverInitialized]
   );
 
   return (

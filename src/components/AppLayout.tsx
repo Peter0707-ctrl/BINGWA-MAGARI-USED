@@ -200,6 +200,9 @@ export function AppLayout({
     setCurPw('');
     setNextPw('');
     setConfirmPw('');
+    setShowCurPw(false);
+    setShowNextPw(false);
+    setShowConfirmPw(false);
     setPwModalOpen(false);
   };
 

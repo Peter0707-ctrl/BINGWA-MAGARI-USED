@@ -1029,24 +1029,10 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
     if (Array.isArray(existingInner.offices)) next.offices = existingInner.offices;
   }
 
-  // 6. Prevent staff tampering: non-admins cannot add/remove staff or escalate role/status
+  // 6. Prevent staff tampering: non-admins cannot add/remove staff or escalate role/status/passwords via PUT /api/state
+  // (Self-service password changes go exclusively through POST /api/auth/change-password with current-password verification.)
   if (!ctx.canManageStaff && Array.isArray(existingInner.staff)) {
-    const incomingStaffById = new Map(
-      (Array.isArray(next.staff) ? next.staff : []).map((s) => [s.id, s])
-    );
-    next.staff = existingInner.staff.map((prevMember) => {
-      const candidate = incomingStaffById.get(prevMember.id);
-      if (!candidate) return prevMember;
-      if (
-        ctx.userId &&
-        prevMember.id === ctx.userId &&
-        typeof candidate.passwordHash === 'string' &&
-        candidate.passwordHash.startsWith('pbkdf2$')
-      ) {
-        return { ...prevMember, passwordHash: candidate.passwordHash, mustChangePassword: false };
-      }
-      return prevMember;
-    });
+    next.staff = existingInner.staff;
   }
 
   return next;
@@ -2120,7 +2106,11 @@ const server = http.createServer(async (req, res) => {
           roleId: auth.user.roleId,
           ip: clientIp,
         });
-        sendJson(req, res, 200, { ok: true, recoveryCodes: plainCodes });
+        sendJson(req, res, 200, {
+          ok: true,
+          recoveryCodes: plainCodes,
+          revision: readDb()?.revision,
+        });
       } catch {
         sendJson(req, res, 400, { ok: false, error: 'Invalid 2FA confirmation payload.' });
       }
@@ -2154,9 +2144,119 @@ const server = http.createServer(async (req, res) => {
           return copy;
         });
         appendSecurityAudit('TWO_FACTOR_DISABLED', { userId: auth.user.id, ip: clientIp });
-        sendJson(req, res, 200, { ok: true });
+        sendJson(req, res, 200, { ok: true, revision: readDb()?.revision });
       } catch {
         sendJson(req, res, 400, { ok: false, error: 'Invalid request payload.' });
+      }
+      return;
+    }
+
+    if (pathname === '/api/auth/change-password' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, {
+          ok: false,
+          error: auth.error || 'Authentication required.',
+        });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+        const currentPassword = String(body?.currentPassword || '');
+        const newPassword = String(body?.newPassword || '').trim();
+        if (!verifyPassword(currentPassword, auth.user.passwordHash)) {
+          appendSecurityAudit('PASSWORD_CHANGE_FAILED', {
+            userId: auth.user.id,
+            ip: clientIp,
+            device: getDeviceLabelHeader(req),
+          });
+          sendJson(req, res, 401, { ok: false, error: 'Current password is incorrect.' });
+          return;
+        }
+        const pwError = validateStrongPassword(newPassword);
+        if (pwError) {
+          sendJson(req, res, 400, { ok: false, error: pwError });
+          return;
+        }
+        if (verifyPassword(newPassword, auth.user.passwordHash)) {
+          sendJson(req, res, 400, {
+            ok: false,
+            error: 'New password must be different from your current password.',
+          });
+          return;
+        }
+        const nextHash = hashPassword(newPassword);
+        const activityLog = {
+          id: `log-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          staffId: auth.user.id,
+          officeId: auth.user.officeId || '',
+          timestamp: new Date().toISOString(),
+          category: 'Access',
+          action: `${auth.user.fullName} updated their login password`,
+          details: 'Password updated securely',
+        };
+        const saved = await mutateDbInner((inner) => {
+          if (!Array.isArray(inner.staff)) return null;
+          const nextStaff = inner.staff.map((member) => {
+            if (member.id !== auth.user.id) return member;
+            const copy = {
+              ...member,
+              passwordHash: nextHash,
+              hasPassword: true,
+              mustChangePassword: false,
+            };
+            delete copy.pin;
+            return copy;
+          });
+          const existingLogs = Array.isArray(inner.activityLogs) ? inner.activityLogs : [];
+          return {
+            ...inner,
+            staff: nextStaff,
+            activityLogs: [activityLog, ...existingLogs],
+          };
+        });
+        if (!saved) {
+          sendJson(req, res, 500, { ok: false, error: 'Could not save new password. Please retry.' });
+          return;
+        }
+        appendSecurityAudit('PASSWORD_CHANGED', {
+          userId: auth.user.id,
+          ip: clientIp,
+          device: getDeviceLabelHeader(req),
+        });
+        sendJson(req, res, 200, {
+          ok: true,
+          message: 'Password updated successfully.',
+          revision: saved.revision,
+          activityLog,
+        });
+      } catch (err) {
+        sendJson(req, res, err?.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
+          ok: false,
+          error: 'Invalid password update request.',
+        });
+      }
+      return;
+    }
+
+    if (pathname === '/api/auth/verify-password' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, {
+          ok: false,
+          error: auth.error || 'Authentication required.',
+        });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+        if (!verifyPassword(body?.password, auth.user.passwordHash)) {
+          sendJson(req, res, 401, { ok: false, error: 'Current password is incorrect.' });
+          return;
+        }
+        sendJson(req, res, 200, { ok: true });
+      } catch {
+        sendJson(req, res, 400, { ok: false, error: 'Invalid verification payload.' });
       }
       return;
     }

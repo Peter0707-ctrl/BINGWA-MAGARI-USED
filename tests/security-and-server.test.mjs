@@ -1008,4 +1008,100 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       assert.ok(auditText.includes(expectedEvent), `Missing audit event: ${expectedEvent}`);
     }
   });
+
+  it('allows staff to change temporary first-login password via server-verified /api/auth/change-password', async () => {
+    const fp = 'sales2_pw_change_fp';
+    const ip = '10.10.0.44';
+    const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip, 'X-Device-Fingerprint': fp },
+      body: JSON.stringify({ identifier: 'sales2', password: 'SalesTwo2026!' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const { token } = await loginRes.json();
+
+    // Wrong current password -> 401
+    const wrongRes = await fetch(`${BASE_URL}/api/auth/change-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': ip,
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({ currentPassword: 'WrongPassword99', newPassword: 'PrivateSales2026!' }),
+    });
+    assert.equal(wrongRes.status, 401);
+
+    // Same password as current -> 400
+    const sameRes = await fetch(`${BASE_URL}/api/auth/change-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': ip,
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({ currentPassword: 'SalesTwo2026!', newPassword: 'SalesTwo2026!' }),
+    });
+    assert.equal(sameRes.status, 400);
+
+    // Valid temporary password + strong new password -> 200 OK
+    const okRes = await fetch(`${BASE_URL}/api/auth/change-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': ip,
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({ currentPassword: 'SalesTwo2026!', newPassword: 'PrivateSales2026!' }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.equal(okBody.ok, true);
+    assert.equal(typeof okBody.revision, 'number');
+
+    // Old temporary password no longer works
+    const oldLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip, 'X-Device-Fingerprint': fp },
+      body: JSON.stringify({ identifier: 'sales2', password: 'SalesTwo2026!' }),
+    });
+    assert.equal(oldLogin.status, 401);
+
+    // New private password works cleanly and mustChangePassword is false in state
+    const newLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip, 'X-Device-Fingerprint': fp },
+      body: JSON.stringify({ identifier: 'sales2', password: 'PrivateSales2026!' }),
+    });
+    assert.equal(newLogin.status, 200);
+    const newLoginBody = await newLogin.json();
+    const stateAfterRes = await fetch(`${BASE_URL}/api/state`, {
+      headers: {
+        Authorization: `Bearer ${newLoginBody.token}`,
+        'X-Forwarded-For': ip,
+        'X-Device-Fingerprint': fp,
+      },
+    });
+    assert.equal(stateAfterRes.status, 200);
+    const stateAfter = await stateAfterRes.json();
+    const updatedSales2 = stateAfter.state.data.staff.find((s) => s.id === newLoginBody.userId);
+    assert.equal(updatedSales2.mustChangePassword, false);
+    assert.equal(updatedSales2.passwordHash, undefined);
+
+    // Verify /api/auth/verify-password confirms new password on server
+    const verifyRes = await fetch(`${BASE_URL}/api/auth/verify-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${newLoginBody.token}`,
+        'X-Forwarded-For': ip,
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({ password: 'PrivateSales2026!' }),
+    });
+    assert.equal(verifyRes.status, 200);
+  });
 });
