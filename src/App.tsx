@@ -36,6 +36,9 @@ const DealPipelinePage = lazy(() =>
 const ExpensesPage = lazy(() =>
   import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage }))
 );
+const InvoicePage = lazy(() =>
+  import('./pages/InvoicePage').then((m) => ({ default: m.InvoicePage }))
+);
 const FinanceReconciliationPage = lazy(() =>
   import('./pages/FinanceReconciliationPage').then((m) => ({
     default: m.FinanceReconciliationPage,
@@ -223,6 +226,7 @@ function WorkspaceShell() {
             )}
             {effectivePage === 'vehicles' && <VehiclesKeysPage />}
             {effectivePage === 'sales' && <SalesLipaPolepolePage />}
+            {effectivePage === 'invoice' && <InvoicePage />}
             {effectivePage === 'expenses' && <ExpensesPage />}
             {effectivePage === 'settings' && hasPermission('manage_office_settings') && (
               <SettingsPage />

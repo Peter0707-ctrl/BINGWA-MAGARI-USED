@@ -617,6 +617,7 @@ export type ActivePage =
   | 'vehicles'
   | 'yard_ops'
   | 'sales'
+  | 'invoice'
   | 'client_care'
   | 'finance'
   | 'expenses'

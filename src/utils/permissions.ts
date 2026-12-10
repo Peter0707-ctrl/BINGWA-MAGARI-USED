@@ -21,6 +21,7 @@ export function canAccessPage(
     case 'attendance':
     case 'reports':
     case 'vehicles':
+    case 'invoice':
       return true;
     case 'deal_pipeline':
       return (
