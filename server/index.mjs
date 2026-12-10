@@ -468,19 +468,32 @@ function buildSecurityHeaders(req) {
   if (req.headers['x-forwarded-proto'] === 'https') {
     headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
   }
-  if (CORS_ORIGIN) {
-    const reqOrigin = req.headers.origin;
+  if (CORS_ORIGIN && req.headers.origin) {
+    const reqOrigin = String(req.headers.origin).trim();
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    let isCrossOrigin = true;
+    try {
+      const parsedOrigin = new URL(reqOrigin);
+      if (reqHost && parsedOrigin.host.toLowerCase() === reqHost) {
+        isCrossOrigin = false;
+      }
+    } catch {
+      isCrossOrigin = false;
+    }
     const allowedOrigins = CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
-    if (reqOrigin && allowedOrigins.includes(reqOrigin)) {
+    if (isCrossOrigin && allowedOrigins.includes(reqOrigin)) {
       headers['Access-Control-Allow-Origin'] = reqOrigin;
       headers['Access-Control-Allow-Credentials'] = 'true';
       headers.Vary = 'Origin';
-    } else if (allowedOrigins.length === 1 && allowedOrigins[0] !== '*') {
-      headers['Access-Control-Allow-Origin'] = allowedOrigins[0];
+      if (req.method === 'OPTIONS') {
+        headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, OPTIONS';
+        headers['Access-Control-Allow-Headers'] =
+          'Content-Type, Authorization, X-Device-Fingerprint, X-Device-Label';
+      }
     }
-    headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, OPTIONS';
-    headers['Access-Control-Allow-Headers'] =
-      'Content-Type, Authorization, X-Device-Fingerprint, X-Device-Label';
   }
   return headers;
 }
@@ -2373,7 +2386,14 @@ const server = http.createServer(async (req, res) => {
       const safeRelative = path
         .normalize(pathname === '/' ? '/index.html' : pathname)
         .replace(/^(\.\.(\/|\\|$))+/, '');
-      const candidatePath = path.join(DIST_DIR, safeRelative);
+      let candidatePath = path.join(DIST_DIR, safeRelative);
+
+      if (pathname === '/favicon.ico' && !fs.existsSync(candidatePath)) {
+        const pngFallback = path.join(DIST_DIR, 'favicon.png');
+        if (fs.existsSync(pngFallback)) {
+          candidatePath = pngFallback;
+        }
+      }
 
       if (
         candidatePath.startsWith(DIST_DIR) &&
