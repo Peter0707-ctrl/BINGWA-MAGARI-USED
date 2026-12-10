@@ -21,8 +21,8 @@ export function InitialSetupScreen() {
 
   const [officeName, setOfficeName] = useState('Magomeni Main Yard');
   const [officeAddress, setOfficeAddress] = useState('');
-  const [officeLat, setOfficeLat] = useState('-6.80192');
-  const [officeLng, setOfficeLng] = useState('39.25474');
+  const [officeLat, setOfficeLat] = useState('-6.800704');
+  const [officeLng, setOfficeLng] = useState('39.251884');
   const [officeRadius, setOfficeRadius] = useState('50');
   const [pinningGps, setPinningGps] = useState(false);
 
