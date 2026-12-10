@@ -86,6 +86,8 @@ export interface StaffMember {
   totpEnabled?: boolean;
   isPrimaryDirector?: boolean;
   mustChangePassword?: boolean;
+  /** Read-only team sales & all-user reporting access (e.g. Sales Lead Isihaka Mwinyimadi) */
+  canViewTeamReports?: boolean;
   status: StaffStatus;
   joinedDate: string;
   revokedDate?: string;
@@ -610,6 +612,7 @@ export type ActivePage =
   | 'attendance'
   | 'staff'
   | 'reports'
+  | 'team_sales_reports'
   | 'copetra'
   | 'deal_pipeline'
   | 'buy_in'

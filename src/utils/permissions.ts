@@ -1,4 +1,25 @@
-import type { ActivePage, PermissionKey, RoleDefinition } from '../types/app';
+import type { ActivePage, PermissionKey, RoleDefinition, StaffMember } from '../types/app';
+
+/**
+ * Identifies authorized read-only Team Sales & Full User Reports viewers
+ * (specifically Sales Lead Isihaka Mwinyimadi, or any staff granted canViewTeamReports).
+ */
+export function hasTeamReportLeadAccess(user: StaffMember | null | undefined): boolean {
+  if (!user || user.status === 'Revoked') return false;
+  if (user.canViewTeamReports === true) return true;
+  if (user.canViewTeamReports === false) return false;
+  const normEmail = String(user.email || '').trim().toLowerCase();
+  const normUsername = String(user.username || '').trim().toLowerCase();
+  const normName = String(user.fullName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  return (
+    normEmail === 'isihakaomarym@gmail.com' ||
+    normUsername === 'isihakaomarym@gmail.com' ||
+    normName === 'isihaka mwinyimadi'
+  );
+}
 
 /**
  * Single source of truth for page-level access control shared across
@@ -7,7 +28,8 @@ import type { ActivePage, PermissionKey, RoleDefinition } from '../types/app';
 export function canAccessPage(
   page: ActivePage,
   currentRole: RoleDefinition | null,
-  hasPermission: (perm: PermissionKey) => boolean
+  hasPermission: (perm: PermissionKey) => boolean,
+  currentUser?: StaffMember | null
 ): boolean {
   const isBoss = currentRole?.id === 'role-boss';
   const isAccountant = currentRole?.id === 'role-accountant';
@@ -23,6 +45,8 @@ export function canAccessPage(
     case 'vehicles':
     case 'invoice':
       return true;
+    case 'team_sales_reports':
+      return hasTeamReportLeadAccess(currentUser);
     case 'deal_pipeline':
       return (
         isBoss ||

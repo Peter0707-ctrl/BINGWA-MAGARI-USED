@@ -77,9 +77,10 @@ import { useNotifications } from './NotificationContext';
 const LEGACY_DEMO_STORAGE_KEY = 'bingwa_auto_hub_v1';
 const STORAGE_KEY = 'bingwa_prod_hub_v2';
 const SESSION_STORAGE_KEY = 'bingwa_active_session_v1';
-const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes of inactivity
+const SESSION_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes of inactivity
 const SESSION_WARNING_BEFORE_MS = 2 * 60 * 1000; // Warn 2 minutes before idle expiry
 const SESSION_MAX_AGE_MS = 8 * 60 * 60 * 1000; // 8-hour hard shift limit
+const SERVER_PING_INTERVAL_MS = 4 * 60 * 1000; // Refresh server idle timer every 4 min while active
 
 interface ActiveSessionRecord {
   userId: string;
@@ -1277,7 +1278,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [serverInitialized, state]);
 
-  // Cyber-safe session expiry: 30-min inactivity timeout + 8-hour max shift lifetime
+  // Cyber-safe session expiry: 15-min inactivity timeout + 8-hour max shift lifetime
   useEffect(() => {
     const activeUserId = state.currentUserId;
     if (!activeUserId) return;
@@ -1288,6 +1289,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
 
     let lastTouchAt = Date.now();
+    let lastServerPingAt = Date.now();
     let warnedBeforeExpiry = false;
 
     const expireSession = (reason: 'idle' | 'max_age') => {
@@ -1310,7 +1312,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         message:
           reason === 'max_age'
             ? 'Your 8-hour shift session expired. Please sign in again to continue.'
-            : 'Signed out automatically after 30 minutes of inactivity for security.',
+            : 'Signed out automatically after 15 minutes of inactivity for security.',
         tone: 'warning',
         recordInHistory: false,
       });
@@ -1351,6 +1353,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       lastTouchAt = now;
       warnedBeforeExpiry = false;
       touchActiveSession(activeUserId);
+      if (
+        (serverInitialized || Boolean(getStoredServerToken())) &&
+        now - lastServerPingAt >= SERVER_PING_INTERVAL_MS
+      ) {
+        lastServerPingAt = now;
+        void apiRequest('', '/api/auth/ping', { method: 'POST', timeoutMs: 6000 }).catch(() => {});
+      }
     };
 
     const onVisibility = () => {
@@ -1360,16 +1369,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
 
     window.addEventListener('pointerdown', onUserActivity, { passive: true });
+    window.addEventListener('mousemove', onUserActivity, { passive: true });
     window.addEventListener('keydown', onUserActivity, { passive: true });
     window.addEventListener('touchstart', onUserActivity, { passive: true });
     window.addEventListener('scroll', onUserActivity, { passive: true });
     document.addEventListener('visibilitychange', onVisibility);
     const intervalId = window.setInterval(() => {
       void checkExpiry();
-    }, 30_000);
+    }, 15_000);
 
     return () => {
       window.removeEventListener('pointerdown', onUserActivity);
+      window.removeEventListener('mousemove', onUserActivity);
       window.removeEventListener('keydown', onUserActivity);
       window.removeEventListener('touchstart', onUserActivity);
       window.removeEventListener('scroll', onUserActivity);

@@ -51,6 +51,7 @@ const AUTO_BACKUP_HOURS = Number(
 const SESSION_COOKIE_NAME = 'bingwa_session';
 const PBKDF2_ITERATIONS = 100_000;
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8-hour shift token
+const SESSION_IDLE_TIMEOUT_MS = Number(process.env.BINGWA_SESSION_IDLE_MS || 15 * 60 * 1000); // 15-minute inactivity timeout
 const CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5-minute 2FA challenge token
 const SETUP_2FA_TTL_MS = 10 * 60 * 1000; // 10-minute 2FA enrollment token
 const LOGIN_MAX_FAILURES = 4; // Strict 4-attempt limit before lockout
@@ -573,17 +574,29 @@ function verifySignedPayload(token) {
   }
 }
 
+const sessionLastActivity = new Map();
+
+function pruneSessionActivity() {
+  const cutoff = Date.now() - Math.max(SESSION_IDLE_TIMEOUT_MS, 60_000);
+  for (const [jti, ts] of sessionLastActivity.entries()) {
+    if (ts < cutoff) sessionLastActivity.delete(jti);
+  }
+}
+
 function signSessionToken(user, deviceFingerprint = null) {
   const now = Date.now();
+  const jti = crypto.randomBytes(16).toString('hex');
   const payload = {
     purpose: 'session',
     sub: user.id,
     roleId: user.roleId,
     fp: deviceFingerprint || undefined,
-    jti: crypto.randomBytes(16).toString('hex'),
+    jti,
     iat: now,
     exp: now + SESSION_TTL_MS,
   };
+  sessionLastActivity.set(jti, now);
+  if (sessionLastActivity.size > 500) pruneSessionActivity();
   return { token: signSignedPayload(payload), expiresAt: new Date(payload.exp).toISOString() };
 }
 
@@ -628,6 +641,23 @@ function getDbData(db) {
 function getStaffList(db) {
   const data = getDbData(db);
   return Array.isArray(data?.staff) ? data.staff : [];
+}
+
+function hasTeamReportLeadAccess(user) {
+  if (!user || user.status === 'Revoked') return false;
+  if (user.canViewTeamReports === true) return true;
+  if (user.canViewTeamReports === false) return false;
+  const normEmail = String(user.email || '').trim().toLowerCase();
+  const normUsername = String(user.username || '').trim().toLowerCase();
+  const normName = String(user.fullName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  return (
+    normEmail === 'isihakaomarym@gmail.com' ||
+    normUsername === 'isihakaomarym@gmail.com' ||
+    normName === 'isihaka mwinyimadi'
+  );
 }
 
 function userHasPermission(db, user, perm) {
@@ -1126,6 +1156,26 @@ function authenticateRequest(req) {
   const session = verifySessionToken(token);
   if (!session) {
     return { ok: false, status: 401, error: 'Invalid or expired session token. Please sign in again.' };
+  }
+
+  // Server-side 15-minute inactivity timeout enforcement
+  if (session.jti) {
+    const now = Date.now();
+    const lastSeen = sessionLastActivity.get(session.jti);
+    if (typeof lastSeen === 'number' && now - lastSeen >= SESSION_IDLE_TIMEOUT_MS) {
+      sessionLastActivity.delete(session.jti);
+      storage.revokeSessionJti(session.jti, session.exp);
+      appendSecurityAudit('SESSION_IDLE_EXPIRED', {
+        userId: session.sub,
+        ip: getClientIp(req),
+      });
+      return {
+        ok: false,
+        status: 401,
+        error: 'Session expired after 15 minutes of inactivity. Please sign in again.',
+      };
+    }
+    sessionLastActivity.set(session.jti, now);
   }
 
   // Mobile-safe device fingerprint binding: blocks stolen session tokens replayed from another device or stripped of fingerprint header
@@ -2261,9 +2311,23 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (pathname === '/api/auth/ping' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, {
+          ok: false,
+          error: auth.error || 'Session expired. Please sign in again.',
+        });
+        return;
+      }
+      sendJson(req, res, 200, { ok: true, idleTimeoutMs: SESSION_IDLE_TIMEOUT_MS });
+      return;
+    }
+
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
       const auth = authenticateRequest(req);
       if (auth.ok && auth.session?.jti) {
+        sessionLastActivity.delete(auth.session.jti);
         storage.revokeSessionJti(auth.session.jti, auth.session.exp);
         appendSecurityAudit('LOGOUT', { userId: auth.user?.id, ip: clientIp });
       }
@@ -2274,6 +2338,99 @@ const server = http.createServer(async (req, res) => {
         { ok: true },
         { 'Set-Cookie': buildClearSessionCookieHeader(req) }
       );
+      return;
+    }
+
+    // Read-Only Full Team & Sales Agents Report Feed (Boss, All-Staff-Report viewers, and Sales Lead Isihaka Mwinyimadi)
+    if (pathname === '/api/reports/team-full' && req.method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok) {
+        sendJson(req, res, auth.status, { ok: false, error: auth.error });
+        return;
+      }
+      const db = auth.db || readDb();
+      const user = auth.user;
+      const canViewTeam =
+        !user ||
+        isBossAccount(user) ||
+        userHasPermission(db, user, 'view_all_staff_reports') ||
+        hasTeamReportLeadAccess(user);
+      if (!canViewTeam) {
+        sendJson(req, res, 403, {
+          ok: false,
+          error: 'You do not have permission to view full team sales reports.',
+        });
+        return;
+      }
+      const inner = getDbData(db) || {};
+      const canViewCostProfit = !user || userHasPermission(db, user, 'view_cost_profit');
+      const allStaff = Array.isArray(inner.staff) ? inner.staff : [];
+      const bossMember =
+        allStaff.find((m) => m.isPrimaryDirector && m.status !== 'Revoked') ||
+        allStaff.find((m) => m.roleId === 'role-boss' && m.status !== 'Revoked') ||
+        allStaff.find((m) => m.roleId === 'role-boss') ||
+        null;
+
+      const cleanStaff = allStaff.map((m) => ({
+        id: m.id,
+        fullName: m.fullName,
+        username: m.username,
+        deskLabel: m.deskLabel,
+        roleId: m.roleId,
+        officeId: m.officeId,
+        phone: m.phone,
+        email: m.email,
+        status: m.status,
+        joinedDate: m.joinedDate,
+        leaveStatus: m.leaveStatus,
+        leaveUntilDate: m.leaveUntilDate,
+        canViewTeamReports: m.canViewTeamReports,
+      }));
+
+      const cleanVehicles = Array.isArray(inner.vehicles)
+        ? inner.vehicles.map((v) => (canViewCostProfit ? v : { ...v, buyingPriceTzs: 0 }))
+        : [];
+
+      const cleanSales = Array.isArray(inner.sales)
+        ? inner.sales.map((s) => {
+            if (canViewCostProfit) return s;
+            const copy = { ...s };
+            delete copy.bossProfitTzs;
+            delete copy.bossProfitNote;
+            return copy;
+          })
+        : [];
+
+      const cleanDeals = Array.isArray(inner.dealFiles)
+        ? inner.dealFiles.map((d) => {
+            if (canViewCostProfit) return d;
+            const copy = { ...d };
+            delete copy.bossProfitTzs;
+            delete copy.bossProfitNote;
+            return copy;
+          })
+        : [];
+
+      sendJson(req, res, 200, {
+        ok: true,
+        generatedAt: new Date().toISOString(),
+        bossContact: bossMember
+          ? {
+              fullName: bossMember.fullName,
+              phone: bossMember.phone || '',
+              email: bossMember.email || '',
+            }
+          : null,
+        offices: Array.isArray(inner.offices) ? inner.offices : [],
+        roles: Array.isArray(inner.roles) ? inner.roles : [],
+        staff: cleanStaff,
+        vehicles: cleanVehicles,
+        sales: cleanSales,
+        dealFiles: cleanDeals,
+        leads: Array.isArray(inner.leads) ? inner.leads : [],
+        attendance: Array.isArray(inner.attendance) ? inner.attendance : [],
+        activityLogs: Array.isArray(inner.activityLogs) ? inner.activityLogs : [],
+      });
       return;
     }
 

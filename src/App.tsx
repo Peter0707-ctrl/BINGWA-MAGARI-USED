@@ -50,6 +50,9 @@ const ItSupportPage = lazy(() =>
 const ReportsPage = lazy(() =>
   import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
 );
+const TeamReportsPage = lazy(() =>
+  import('./pages/TeamReportsPage').then((m) => ({ default: m.TeamReportsPage }))
+);
 const SalesLipaPolepolePage = lazy(() =>
   import('./pages/SalesLipaPolepolePage').then((m) => ({ default: m.SalesLipaPolepolePage }))
 );
@@ -144,7 +147,9 @@ function WorkspaceShell() {
 
   const effectivePage: ActivePage = useMemo(() => {
     if (!currentUser) return 'dashboard';
-    return canAccessPage(activePage, currentRole, hasPermission) ? activePage : 'dashboard';
+    return canAccessPage(activePage, currentRole, hasPermission, currentUser)
+      ? activePage
+      : 'dashboard';
   }, [activePage, currentRole, currentUser, hasPermission]);
 
   const handleInstallPwa = async () => {
@@ -202,6 +207,7 @@ function WorkspaceShell() {
             {effectivePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} />}
             {effectivePage === 'attendance' && <AttendancePage />}
             {effectivePage === 'reports' && <ReportsPage onNavigate={setActivePage} />}
+            {effectivePage === 'team_sales_reports' && <TeamReportsPage />}
             {effectivePage === 'copetra' && currentRole?.id === 'role-boss' && (
               <CopetraPage />
             )}

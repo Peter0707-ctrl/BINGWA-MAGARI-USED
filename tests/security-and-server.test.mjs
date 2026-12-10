@@ -1104,4 +1104,129 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     });
     assert.equal(verifyRes.status, 200);
   });
+
+  it('enforces 15-minute idle session config and grants read-only /api/reports/team-full exclusively to Isihaka Mwinyimadi among sales agents', async () => {
+    // 1. Regular sales agent (sales2) is strictly forbidden from /api/reports/team-full
+    const s2Fp = 'sales2_team_forbidden_fp';
+    const s2Ip = '10.10.0.51';
+    const s2Login = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': s2Ip, 'X-Device-Fingerprint': s2Fp },
+        body: JSON.stringify({ identifier: 'sales2', password: 'PrivateSales2026!' }),
+      })
+    ).json();
+    assert.ok(s2Login.token);
+
+    // Ping confirms 15-minute (900,000 ms) idle timeout active for all users
+    const pingRes = await fetch(`${BASE_URL}/api/auth/ping`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${s2Login.token}`,
+        'X-Forwarded-For': s2Ip,
+        'X-Device-Fingerprint': s2Fp,
+      },
+    });
+    assert.equal(pingRes.status, 200);
+    const pingBody = await pingRes.json();
+    assert.equal(pingBody.idleTimeoutMs, 15 * 60 * 1000);
+
+    const s2TeamRes = await fetch(`${BASE_URL}/api/reports/team-full`, {
+      headers: {
+        Authorization: `Bearer ${s2Login.token}`,
+        'X-Forwarded-For': s2Ip,
+        'X-Device-Fingerprint': s2Fp,
+      },
+    });
+    assert.equal(s2TeamRes.status, 403);
+
+    // 2. Director adds Sales agent Isihaka Mwinyimadi (same role-sales, no admin role escalation)
+    const dirFp = 'dir_add_isihaka_fp';
+    const dirIp = '10.10.0.52';
+    const dirLogin = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+        body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+      })
+    ).json();
+    const curStateRes = await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${dirLogin.token}`, 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+      })
+    ).json();
+    const curData = curStateRes.state.data;
+    const putRes = await fetch(`${BASE_URL}/api/state`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirLogin.token}`,
+        'X-Forwarded-For': dirIp,
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({
+        data: {
+          ...curData,
+          staff: [
+            ...curData.staff,
+            {
+              id: 'staff-isihaka',
+              fullName: 'Isihaka Mwinyimadi',
+              username: 'isihakaomarym@gmail.com',
+              roleId: 'role-sales',
+              officeId: 'office-1',
+              phone: '+255712000999',
+              email: 'isihakaomarym@gmail.com',
+              pin: 'IsihakaTemp2026!',
+              status: 'Active',
+              joinedDate: '2026-12-10',
+            },
+          ],
+        },
+      }),
+    });
+    assert.equal(putRes.status, 200);
+
+    // 3. Isihaka logs in and reads /api/reports/team-full cleanly with secret costs shielded
+    const isiFp = 'isihaka_device_fp';
+    const isiIp = '10.10.0.53';
+    const isiLogin = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+        body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaTemp2026!' }),
+      })
+    ).json();
+    assert.ok(isiLogin.token);
+
+    const teamRes = await fetch(`${BASE_URL}/api/reports/team-full`, {
+      headers: {
+        Authorization: `Bearer ${isiLogin.token}`,
+        'X-Forwarded-For': isiIp,
+        'X-Device-Fingerprint': isiFp,
+      },
+    });
+    assert.equal(teamRes.status, 200);
+    const teamBody = await teamRes.json();
+    assert.equal(teamBody.ok, true);
+    assert.ok(teamBody.staff.length >= 4);
+    assert.ok(teamBody.dealFiles.some((d) => d.assignedSalesStaffId === 'staff-sales-1'));
+    assert.ok(teamBody.dealFiles.some((d) => d.assignedSalesStaffId === 'staff-sales-2'));
+    assert.ok(teamBody.bossContact?.phone);
+    // Secret buying costs, Boss profit, and password hashes MUST stay hidden
+    assert.equal(teamBody.vehicles.every((v) => v.buyingPriceTzs === 0), true);
+    assert.equal(teamBody.sales.every((s) => s.bossProfitTzs === undefined), true);
+    assert.equal(teamBody.staff.every((m) => m.passwordHash === undefined), true);
+
+    // 4. Verify Isihaka's normal GET /api/state stays row-isolated (cannot edit other agents' deals)
+    const isiStateRes = await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${isiLogin.token}`, 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+      })
+    ).json();
+    assert.equal(
+      isiStateRes.state.data.dealFiles.some((d) => d.assignedSalesStaffId === 'staff-sales-2'),
+      false
+    );
+  });
 });

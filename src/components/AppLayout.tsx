@@ -12,6 +12,7 @@ import {
   CreditCard,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   FileText,
   KeyRound,
   LayoutDashboard,
@@ -60,6 +61,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'deal_pipeline', labelKey: 'nav_deal_pipeline', icon: ClipboardCheck },
   { id: 'buy_in', labelKey: 'nav_buy_in', icon: ShieldCheck },
   { id: 'reports', labelKey: 'nav_reports', icon: BarChart3 },
+  { id: 'team_sales_reports', labelKey: 'nav_team_sales_reports', icon: FileSpreadsheet },
   { id: 'vehicles', labelKey: 'nav_vehicles', icon: Car },
   { id: 'sales', labelKey: 'nav_sales', icon: CreditCard },
   { id: 'invoice', labelKey: 'nav_invoice', icon: FileText },
@@ -218,7 +220,7 @@ export function AppLayout({
       : 0;
 
   const visibleNav = NAV_ITEMS.filter((item) =>
-    canAccessPage(item.id, currentRole, hasPermission)
+    canAccessPage(item.id, currentRole, hasPermission, currentUser)
   );
 
   return (
