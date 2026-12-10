@@ -104,10 +104,10 @@ export function isWeekendDateIso(isoDate: string): boolean {
 }
 
 /**
- * Returns true if current East Africa Time (Tanzania) is at or past the daily absence cutoff
- * (default 10:30 AM EAT), after which unsigned weekday staff are automatically marked Absent (Hayupo).
+ * Returns true if current East Africa Time (Tanzania) is at or past the evening absence cutoff
+ * (default 19:00 / 7:00 PM EAT), after which unsigned weekday staff are automatically marked Absent (Hayupo).
  */
-export function isPastAbsenceCutoffEat(cutoffHour = 10, cutoffMinute = 30): boolean {
+export function isPastAbsenceCutoffEat(cutoffHour = 19, cutoffMinute = 0): boolean {
   const { hour, minute } = getTanzaniaDateParts();
   const h = Number(hour) || 0;
   const m = Number(minute) || 0;

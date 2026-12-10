@@ -36,7 +36,7 @@ export function AttendancePage() {
   const isSelectedWeekend = isWeekendDateIso(effectiveDate);
   const isPastDate = effectiveDate < today;
   const isAbsentMarkedForDate =
-    !isSelectedWeekend && (isPastDate || (effectiveDate === today && isPastAbsenceCutoffEat(10, 30)));
+    !isSelectedWeekend && (isPastDate || (effectiveDate === today && isPastAbsenceCutoffEat(19, 0)));
 
   const myTodayRecord = attendance.find(
     (a) => a.staffId === currentUser?.id && a.date === today
@@ -152,7 +152,7 @@ export function AttendancePage() {
               Morning Attendance Required Before Starting Work
             </p>
             <p className="text-xs text-[#B45309] mt-0.5">
-              Please tap <strong>Sign In Now</strong> below upon arrival at Bingwa Magari Used. Your workspace menus (Pipeline, Sales, Reports, etc.) will unlock automatically as soon as your morning attendance is recorded for today ({today}). Staff who do not check in by 10:30 AM are automatically marked <strong>Absent (Hayupo)</strong>.
+              Please tap <strong>Sign In Now</strong> below upon arrival at Bingwa Magari Used. Your workspace menus (Pipeline, Sales, Reports, etc.) will unlock automatically as soon as your morning attendance is recorded for today ({today}). Staff who do not mark Present by evening (7:00 PM) are automatically marked <strong>Absent (Hayupo)</strong>.
             </p>
           </div>
         </div>
@@ -251,7 +251,7 @@ export function AttendancePage() {
                     ? `Weekend (${effectiveDate}) — Optional attendance (staff who came in are marked Present)`
                     : isAbsentMarkedForDate
                       ? `Weekday (${effectiveDate}) — Staff without check-in are automatically marked Absent (Hayupo)`
-                      : `Weekday (${effectiveDate}) — Morning check-in window open (auto-marks Absent after 10:30 AM EAT)`}
+                      : `Weekday (${effectiveDate}) — Check-in open until evening (auto-marks Absent at 7:00 PM EAT if not Present)`}
                 </p>
               </div>
               <div className="flex items-center gap-2">
