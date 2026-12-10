@@ -453,6 +453,9 @@ function buildSecurityHeaders(req) {
     ? "script-src 'self' https://challenges.cloudflare.com"
     : "script-src 'self'";
   const frameSrc = TURNSTILE_SITE_KEY ? 'frame-src https://challenges.cloudflare.com;' : '';
+  const connectSrc = TURNSTILE_SITE_KEY
+    ? "connect-src 'self' https://challenges.cloudflare.com"
+    : "connect-src 'self'";
   const headers = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
@@ -460,7 +463,7 @@ function buildSecurityHeaders(req) {
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(self)',
     'X-Robots-Tag': 'noindex, nofollow, noarchive',
     'Content-Security-Policy':
-      `default-src 'self'; ${scriptSrc}; ${frameSrc} style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`,
+      `default-src 'self'; ${scriptSrc}; ${frameSrc} style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; ${connectSrc}; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`,
   };
   if (req.headers['x-forwarded-proto'] === 'https') {
     headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
