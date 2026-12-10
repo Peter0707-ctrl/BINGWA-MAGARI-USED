@@ -314,7 +314,7 @@ export function initPwaUpdater(): void {
 
   if (!('serviceWorker' in navigator)) return;
 
-  window.addEventListener('load', () => {
+  const startServiceWorker = () => {
     if (!import.meta.env.PROD) {
       // Unregister stale SW in dev so Vite HMR never serves cached modules
       navigator.serviceWorker
@@ -340,6 +340,8 @@ export function initPwaUpdater(): void {
       }
     });
 
+    // Register immediately (without waiting for window.load) so Chrome/Edge/Android
+    // evaluate PWA installability and fire beforeinstallprompt on the very first visit.
     navigator.serviceWorker
       .register('/sw.js', { updateViaCache: 'none' })
       .then((reg) => {
@@ -396,7 +398,9 @@ export function initPwaUpdater(): void {
         void checkForPwaUpdate(false);
       }
     }, PERIODIC_CHECK_MS);
-  });
+  };
+
+  startServiceWorker();
 }
 
 function subscribePwaUpdate(listener: () => void): () => void {

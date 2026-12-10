@@ -5,6 +5,7 @@ const CACHE_NAME = `bingwa-hub-${BUILD_ID}`;
 
 const SHELL_ASSETS = [
   '/index.html',
+  '/pwa-early.js',
   '/manifest.webmanifest',
   '/favicon.png',
   '/bingwa-logo.png',
@@ -108,6 +109,7 @@ self.addEventListener('fetch', (event) => {
   // 2. Manifest & unhashed shell files: network-first bypassing HTTP cache
   const isUnhashedShell =
     url.pathname === '/manifest.webmanifest' ||
+    url.pathname === '/pwa-early.js' ||
     url.pathname === '/index.html' ||
     url.pathname === '/';
 

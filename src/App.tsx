@@ -127,17 +127,20 @@ function WorkspaceShell() {
     wasPromptDismissedThisSession()
   );
   const [installPromptVisible, setInstallPromptVisible] = useState(false);
+  const [installingPwa, setInstallingPwa] = useState(false);
 
-  // Show the prominent PWA Install card automatically on first open whenever not yet installed as an app
+  // Show the prominent PWA Install card ONLY when 1-click native install is genuinely ready
+  // (or on iOS Safari where Share -> Add to Home Screen is the only Apple mechanism).
+  // Never show a fallback button that tells desktop users to hunt in the browser bar.
   useEffect(() => {
-    if (!introDone || isStandalonePwa || promptDismissed) return;
-    const delayMs = canNativeInstall ? 300 : 700;
+    if ((!introDone && !currentUser) || isStandalonePwa || promptDismissed) return;
+    if (!canNativeInstall && !isIos) return;
     const timer = window.setTimeout(() => {
       setInstallPromptVisible(true);
       triggerSilentPulse();
-    }, delayMs);
+    }, 250);
     return () => window.clearTimeout(timer);
-  }, [canNativeInstall, introDone, isStandalonePwa, promptDismissed]);
+  }, [canNativeInstall, currentUser, introDone, isIos, isStandalonePwa, promptDismissed]);
 
   const effectivePage: ActivePage = useMemo(() => {
     if (!currentUser) return 'dashboard';
@@ -145,30 +148,34 @@ function WorkspaceShell() {
   }, [activePage, currentRole, currentUser, hasPermission]);
 
   const handleInstallPwa = async () => {
-    const outcome = await installApp();
-    if (outcome === 'accepted') {
+    if (installingPwa) return;
+    setInstallingPwa(true);
+    try {
+      const outcome = await installApp();
+      if (outcome === 'accepted') {
+        setInstallPromptVisible(false);
+        notify({
+          title: 'App Installed',
+          message: 'Bingwa Magari Used is now installed on this device.',
+          tone: 'success',
+        });
+        return;
+      }
+      if (outcome === 'dismissed') {
+        setInstallPromptVisible(false);
+        return;
+      }
+      if (outcome === 'ios') {
+        notify({
+          title: 'Add to Home Screen',
+          message: 'Tap the Share button at the bottom of Safari, then select "Add to Home Screen".',
+          tone: 'info',
+        });
+        return;
+      }
       setInstallPromptVisible(false);
-      notify({
-        title: 'App Installed',
-        message: 'Bingwa Magari Used is now installed on this device.',
-        tone: 'success',
-      });
-      return;
-    }
-    if (outcome === 'ios') {
-      notify({
-        title: 'Add to Home Screen',
-        message: 'Tap the Share button at the bottom of Safari, then select "Add to Home Screen".',
-        tone: 'info',
-      });
-      return;
-    }
-    if (outcome === 'manual') {
-      notify({
-        title: 'Install from Browser Bar',
-        message: 'Click the Install App icon on the right side of the browser address bar to pin to Desktop.',
-        tone: 'info',
-      });
+    } finally {
+      setInstallingPwa(false);
     }
   };
 
@@ -235,8 +242,8 @@ function WorkspaceShell() {
         </AppLayout>
       )}
 
-      {/* Prominent Desktop/Mobile PWA Install Banner (appears automatically on first visit until installed) */}
-      {installPromptVisible && !isStandalonePwa && !promptDismissed && (
+      {/* Prominent Desktop/Mobile 1-Click PWA Install Banner (shown only when direct install is ready) */}
+      {installPromptVisible && !isStandalonePwa && !promptDismissed && (canNativeInstall || isIos) && (
         <div className="no-print fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[360px] max-w-[calc(100vw-2rem)] toast-vibrate bg-white border-2 border-[#4ADE80] rounded-2xl p-3.5 shadow-md">
           <div className="flex items-start gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-[#DCFCE7] border border-[#BBF7D0] flex items-center justify-center shrink-0">
@@ -264,10 +271,11 @@ function WorkspaceShell() {
               <div className="mt-2.5 flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={installingPwa}
                   onClick={() => void handleInstallPwa()}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#4ADE80] hover:bg-[#22C55E] text-[#052E16] text-xs font-bold cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-lg bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-60 text-[#052E16] text-xs font-bold cursor-pointer"
                 >
-                  Install App Now
+                  {installingPwa ? 'Installing...' : 'Install App Now'}
                 </button>
                 <button
                   type="button"

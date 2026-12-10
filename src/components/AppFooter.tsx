@@ -13,7 +13,7 @@ const COPYRIGHT_YEARS = `2026–${Math.max(2027, new Date().getFullYear())}`;
 export function AppFooter() {
   const { t } = useLanguage();
   const { notify } = useNotifications();
-  const { isInstalled, installApp } = usePwaInstall();
+  const { isInstalled, canNativeInstall, isIos, installApp } = usePwaInstall();
   const { updateAvailable, checking, updating, statusMessage } = usePwaUpdate();
 
   const handleInstallClick = async () => {
@@ -28,12 +28,6 @@ export function AppFooter() {
       notify({
         title: 'Add to Home Screen',
         message: 'Tap Share in Safari, then choose "Add to Home Screen".',
-        tone: 'info',
-      });
-    } else if (outcome === 'manual') {
-      notify({
-        title: 'Install App',
-        message: 'Click the Install App icon in your browser address bar to save on this PC.',
         tone: 'info',
       });
     }
@@ -53,7 +47,7 @@ export function AppFooter() {
           <span>{t('footer_portal')}</span>
           <span aria-hidden="true">•</span>
           <span>&copy; {COPYRIGHT_YEARS} {t('footer_rights')}</span>
-          {!isInstalled && (
+          {!isInstalled && (canNativeInstall || isIos) && (
             <>
               <span aria-hidden="true">•</span>
               <button

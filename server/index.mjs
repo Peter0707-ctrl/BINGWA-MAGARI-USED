@@ -175,6 +175,7 @@ const MIME_TYPES = {
 const NO_CACHE_FILES = new Set([
   '/',
   '/index.html',
+  '/pwa-early.js',
   '/sw.js',
   '/version.json',
   '/manifest.webmanifest',
