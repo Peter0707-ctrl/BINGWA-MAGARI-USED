@@ -78,21 +78,24 @@ export function LoginScreen(_props: LoginScreenProps) {
   const turnstileWidgetIdRef = useRef<string | null>(null);
   const mountedAtRef = useRef<number>(0);
 
-  // Check if this device is already locked out on mount
+  // Record mount timestamp; only apply local browser lockout in offline mode
+  // (when online server is active, server is authoritative so IT/Boss Unlock works immediately)
   useEffect(() => {
     mountedAtRef.current = Date.now();
     let cancelled = false;
-    void getDeviceFingerprint().then((fp) => {
-      if (cancelled) return;
-      const check = checkLoginRateLimit('', fp);
-      if (!check.allowed && check.retryAfterSeconds > 0) {
-        setLockedSeconds(check.retryAfterSeconds);
-      }
-    });
+    if (!turnstileSiteKey) {
+      void getDeviceFingerprint().then((fp) => {
+        if (cancelled) return;
+        const check = checkLoginRateLimit('', fp);
+        if (!check.allowed && check.retryAfterSeconds > 0 && !navigator.onLine) {
+          setLockedSeconds(check.retryAfterSeconds);
+        }
+      });
+    }
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [turnstileSiteKey]);
 
   // Load Cloudflare Turnstile only if configured via server env vars
   useEffect(() => {

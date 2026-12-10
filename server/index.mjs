@@ -364,22 +364,32 @@ function forceLockKeys(keys, durationMs = LOGIN_LOCKOUT_MS) {
   return Math.ceil(durationMs / 1000);
 }
 
-function recordLoginFailures(keys) {
+function recordLoginFailures(keys, ownerIdentifier = '') {
   const now = Date.now();
   let lockedNow = false;
   let minRemaining = LOGIN_MAX_FAILURES;
+  const cleanOwner = String(ownerIdentifier || '').trim().toLowerCase();
 
   for (const key of keys) {
     if (!key) continue;
     const current = lockoutStore.get(key) || { attempts: [], lockedUntil: 0 };
     const recent = current.attempts.filter((ts) => now - ts < LOGIN_LOCKOUT_MS);
     recent.push(now);
+    const metaOwner = cleanOwner || current.ownerIdentifier || undefined;
     if (recent.length >= LOGIN_MAX_FAILURES) {
-      lockoutStore.set(key, { attempts: recent, lockedUntil: now + LOGIN_LOCKOUT_MS });
+      lockoutStore.set(key, {
+        attempts: recent,
+        lockedUntil: now + LOGIN_LOCKOUT_MS,
+        ownerIdentifier: metaOwner,
+      });
       lockedNow = true;
       minRemaining = 0;
     } else {
-      lockoutStore.set(key, { attempts: recent, lockedUntil: current.lockedUntil || 0 });
+      lockoutStore.set(key, {
+        attempts: recent,
+        lockedUntil: current.lockedUntil || 0,
+        ownerIdentifier: metaOwner,
+      });
       minRemaining = Math.min(minRemaining, LOGIN_MAX_FAILURES - recent.length);
     }
   }
@@ -389,6 +399,34 @@ function recordLoginFailures(keys) {
     remainingAttempts: minRemaining,
     retryAfterSec: lockedNow ? Math.ceil(LOGIN_LOCKOUT_MS / 1000) : 0,
   };
+}
+
+function unlockStaffMemberLockouts(staffMember) {
+  if (!staffMember) return 0;
+  const identifiers = new Set(
+    [
+      String(staffMember.email || '').trim().toLowerCase(),
+      String(staffMember.email || '').split('@')[0].trim().toLowerCase(),
+      String(staffMember.username || '').trim().toLowerCase(),
+      String(staffMember.phone || '').replace(/\s+/g, '').trim().toLowerCase(),
+    ].filter(Boolean)
+  );
+  const keysToClear = [];
+  for (const id of identifiers) {
+    keysToClear.push(`acct:${id}`);
+  }
+  for (const [key, rec] of lockoutStore.entries()) {
+    if (key.startsWith('ban:')) continue; // Never clear exploit scanner bans
+    if (rec?.ownerIdentifier && identifiers.has(String(rec.ownerIdentifier).toLowerCase())) {
+      keysToClear.push(key);
+    }
+  }
+  const uniqueKeys = [...new Set(keysToClear)];
+  const before = uniqueKeys.filter((k) => lockoutStore.has(k)).length;
+  if (before > 0) {
+    clearLoginFailures(uniqueKeys);
+  }
+  return before;
 }
 
 function clearLoginFailures(keys) {
@@ -746,12 +784,16 @@ function canSeeDeal(deal, ctx) {
 
 function canSeeLead(lead, ctx) {
   if (!lead || ctx.canSeeAllSales) return true;
-  return lead.assignedStaffId === ctx.userId;
+  return lead.salesStaffId === ctx.userId || lead.assignedStaffId === ctx.userId;
 }
 
 function canSeeSale(sale, ctx) {
   if (!sale || ctx.canSeeAllSales) return true;
-  return sale.salesAgentId === ctx.userId;
+  return (
+    sale.salesStaffId === ctx.userId ||
+    sale.originalSalesStaffId === ctx.userId ||
+    sale.salesAgentId === ctx.userId
+  );
 }
 
 function canSeeAttendance(rec, ctx) {
@@ -778,22 +820,40 @@ function sanitizeStaffForStorage(incomingStaff, existingStaff) {
   const existingById = new Map((existingStaff || []).map((s) => [s.id, s]));
   return incomingStaff.map((member) => {
     const prev = existingById.get(member.id);
-    let resolvedHash =
+    const incomingHash =
       typeof member.passwordHash === 'string' && member.passwordHash.startsWith('pbkdf2$')
         ? member.passwordHash
+        : typeof member.pin === 'string' && member.pin.trim()
+        ? hashPassword(member.pin.trim())
         : undefined;
-
-    if (!resolvedHash && typeof member.pin === 'string' && member.pin.trim()) {
-      resolvedHash = hashPassword(member.pin.trim());
-    }
-    if (!resolvedHash && prev?.passwordHash) {
-      resolvedHash = prev.passwordHash;
-    }
 
     const sanitized = { ...member };
     delete sanitized.pin;
-    if (resolvedHash) {
-      sanitized.passwordHash = resolvedHash;
+
+    if (prev && prev.passwordHash) {
+      // NEVER let a stale browser tab overwrite an existing staff member's password via PUT /api/state.
+      // Only accept a replacement hash when paired with a strictly newer passwordUpdatedAt timestamp.
+      const prevUpdatedAt = Number(prev.passwordUpdatedAt || 0);
+      const incomingUpdatedAt = Number(member.passwordUpdatedAt || 0);
+      const isNewerPasswordUpdate = Boolean(
+        incomingHash &&
+          incomingHash !== prev.passwordHash &&
+          incomingUpdatedAt > prevUpdatedAt
+      );
+      if (isNewerPasswordUpdate) {
+        sanitized.passwordHash = incomingHash;
+        sanitized.passwordUpdatedAt = incomingUpdatedAt;
+      } else {
+        sanitized.passwordHash = prev.passwordHash;
+        if (prevUpdatedAt > 0) sanitized.passwordUpdatedAt = prevUpdatedAt;
+        // Never let a stale tab revert a user who already changed their temporary password back to Pending
+        if (prev.mustChangePassword === false) {
+          sanitized.mustChangePassword = false;
+        }
+      }
+    } else if (incomingHash) {
+      sanitized.passwordHash = incomingHash;
+      sanitized.passwordUpdatedAt = Number(member.passwordUpdatedAt || Date.now());
     }
 
     if (isBossAccount(sanitized)) {
@@ -1228,7 +1288,9 @@ function authenticateRequest(req) {
 function isSecurityAdmin(auth) {
   if (!auth.ok) return false;
   if (!auth.user) return true;
-  return auth.user.roleId === 'role-boss' || auth.user.roleId === 'role-it';
+  if (auth.user.roleId === 'role-boss' || auth.user.roleId === 'role-it') return true;
+  const db = auth.db || readDb();
+  return userHasPermission(db, auth.user, 'manage_it_assets');
 }
 
 function sendJson(req, res, status, data, extraHeaders = {}) {
@@ -1785,7 +1847,7 @@ const server = http.createServer(async (req, res) => {
         );
 
         if (!user || !verifyPassword(password, user.passwordHash)) {
-          const fail = recordLoginFailures(lockKeys);
+          const fail = recordLoginFailures(lockKeys, norm);
           appendSecurityAudit(fail.lockedNow ? 'LOGIN_LOCKED_4_FAILURES' : 'LOGIN_FAILED', {
             identifier: norm || 'empty',
             ip: clientIp,
@@ -2236,11 +2298,14 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         const nextHash = hashPassword(newPassword);
+        const nowMs = Date.now();
+        const { dateIso, timeHm } = getTanzaniaServerDateTime();
         const activityLog = {
-          id: `log-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          id: `log-${nowMs}-${crypto.randomBytes(3).toString('hex')}`,
           staffId: auth.user.id,
           officeId: auth.user.officeId || '',
-          timestamp: new Date().toISOString(),
+          date: dateIso,
+          time: timeHm,
           category: 'Access',
           action: `${auth.user.fullName} updated their login password`,
           details: 'Password updated securely',
@@ -2252,6 +2317,7 @@ const server = http.createServer(async (req, res) => {
             const copy = {
               ...member,
               passwordHash: nextHash,
+              passwordUpdatedAt: nowMs,
               hasPassword: true,
               mustChangePassword: false,
             };
@@ -2431,6 +2497,125 @@ const server = http.createServer(async (req, res) => {
         attendance: Array.isArray(inner.attendance) ? inner.attendance : [],
         activityLogs: Array.isArray(inner.activityLogs) ? inner.activityLogs : [],
       });
+      return;
+    }
+
+    // Admin / IT Support direct staff password reset (saves directly to PostgreSQL + unlocks user lockouts)
+    if (pathname === '/api/admin/staff/reset-password' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, {
+          ok: false,
+          error: auth.error || 'Authentication required.',
+        });
+        return;
+      }
+      const db = auth.db || readDb();
+      const canReset =
+        isSecurityAdmin(auth) ||
+        userHasPermission(db, auth.user, 'manage_staff_access') ||
+        userHasPermission(db, auth.user, 'manage_it_assets');
+      if (!canReset) {
+        sendJson(req, res, 403, {
+          ok: false,
+          error: 'Only Director or IT Support can reset staff passwords.',
+        });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+        const staffId = String(body?.staffId || '').trim();
+        const newPassword = String(body?.newPassword || '').trim();
+        if (!staffId) {
+          sendJson(req, res, 400, { ok: false, error: 'Staff ID is required.' });
+          return;
+        }
+        const pwError = validateStrongPassword(newPassword);
+        if (pwError) {
+          sendJson(req, res, 400, { ok: false, error: pwError });
+          return;
+        }
+        const staffList = getStaffList(db);
+        const target = staffList.find((s) => s.id === staffId);
+        if (!target) {
+          sendJson(req, res, 404, { ok: false, error: 'Staff member not found.' });
+          return;
+        }
+        if (target.isPrimaryDirector && auth.user.id !== target.id) {
+          sendJson(req, res, 403, {
+            ok: false,
+            error: 'Primary Director password cannot be reset by another account.',
+          });
+          return;
+        }
+        const nextHash = hashPassword(newPassword);
+        const nowMs = Date.now();
+        const { dateIso, timeHm } = getTanzaniaServerDateTime();
+        const activityLog = {
+          id: `log-${nowMs}-${crypto.randomBytes(3).toString('hex')}`,
+          staffId: auth.user.id,
+          officeId: target.officeId || auth.user.officeId || '',
+          date: dateIso,
+          time: timeHm,
+          category: 'Access',
+          action: `Reset login password for ${target.fullName}`,
+          details: `Account (${target.username || target.email}) unlocked with temporary password`,
+        };
+        const saved = await mutateDbInner((inner) => {
+          if (!Array.isArray(inner.staff)) return null;
+          const nextStaff = inner.staff.map((member) => {
+            if (member.id !== staffId) return member;
+            const copy = {
+              ...member,
+              passwordHash: nextHash,
+              passwordUpdatedAt: nowMs,
+              hasPassword: true,
+              mustChangePassword: true,
+            };
+            delete copy.pin;
+            delete copy.passwordResetRequestedAt;
+            return copy;
+          });
+          const nextTickets = Array.isArray(inner.itTickets)
+            ? inner.itTickets.map((t) =>
+                t.createdByStaffId === staffId &&
+                String(t.deviceOrTopic || '').startsWith('Password Reset Request:')
+                  ? { ...t, status: 'Resolved' }
+                  : t
+              )
+            : inner.itTickets;
+          const existingLogs = Array.isArray(inner.activityLogs) ? inner.activityLogs : [];
+          return {
+            ...inner,
+            staff: nextStaff,
+            itTickets: nextTickets,
+            activityLogs: [activityLog, ...existingLogs],
+          };
+        });
+        if (!saved) {
+          sendJson(req, res, 500, { ok: false, error: 'Could not persist password reset.' });
+          return;
+        }
+        const unlockedCount = unlockStaffMemberLockouts(target);
+        appendSecurityAudit('ADMIN_STAFF_PASSWORD_RESET', {
+          adminUserId: auth.user.id,
+          targetStaffId: target.id,
+          unlockedCount,
+          ip: clientIp,
+        });
+        sendJson(req, res, 200, {
+          ok: true,
+          message: `New temporary password saved for ${target.fullName}${unlockedCount > 0 ? ' and account lockout cleared.' : '.'}`,
+          revision: saved.revision,
+          unlockedCount,
+          activityLog,
+        });
+      } catch (err) {
+        sendJson(req, res, err?.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
+          ok: false,
+          error: 'Invalid password reset request.',
+        });
+      }
       return;
     }
 

@@ -151,6 +151,9 @@ export function createStorageEngine({
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
     });
+    pool.on('error', (err) => {
+      logServer('WARN', 'Storage', 'PostgreSQL idle pool client error (auto-recovering)', err);
+    });
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS bingwa_workspace_state (
@@ -289,7 +292,6 @@ export function createStorageEngine({
   }
 
   async function saveState(securedPayload) {
-    cachedState = securedPayload;
     if (usePostgres && pool) {
       await pool.query(
         `INSERT INTO bingwa_workspace_state (id, revision, saved_at, payload)
@@ -300,6 +302,7 @@ export function createStorageEngine({
     } else {
       writeStateToDisk(securedPayload);
     }
+    cachedState = securedPayload;
     return securedPayload;
   }
 

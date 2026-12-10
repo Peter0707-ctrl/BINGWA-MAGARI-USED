@@ -80,6 +80,7 @@ export interface StaffMember {
   phone: string;
   email: string;
   passwordHash?: string;
+  passwordUpdatedAt?: number;
   /** @deprecated Legacy field migrated automatically to PBKDF2 passwordHash on first login */
   pin?: string;
   hasPassword?: boolean;

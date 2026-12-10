@@ -63,7 +63,7 @@ function formatRemaining(sec: number): string {
 }
 
 export function AdminSecurityPanel() {
-  const { currentRole, serverConnected } = useApp();
+  const { currentRole, serverConnected, hasPermission } = useApp();
   const { notify } = useNotifications();
 
   const [status, setStatus] = useState<SecurityStatusResponse | null>(null);
@@ -71,7 +71,10 @@ export function AdminSecurityPanel() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const isAdmin = currentRole?.id === 'role-boss' || currentRole?.id === 'role-it';
+  const isAdmin =
+    currentRole?.id === 'role-boss' ||
+    currentRole?.id === 'role-it' ||
+    hasPermission('manage_it_assets');
 
   const loadStatus = useCallback(async () => {
     if (!isAdmin || !serverConnected) return;

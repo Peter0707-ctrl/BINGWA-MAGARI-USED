@@ -1229,4 +1229,161 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       false
     );
   });
+
+  it('prevents stale PUT /api/state tabs from overwriting changed passwords, supports admin reset + auto-unlock, and preserves salesStaffId visibility', async () => {
+    const isiFp = 'isi_stale_protect_fp';
+    const isiIp = '10.10.0.61';
+    const dirFp = 'dir_stale_push_fp';
+    const dirIp = '10.10.0.62';
+
+    // 1. Isihaka logs in with initial temp password & changes to his own private password
+    const isiLogin1 = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+        body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaTemp2026!' }),
+      })
+    ).json();
+    assert.ok(isiLogin1.token);
+
+    const pwChangeRes = await fetch(`${BASE_URL}/api/auth/change-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${isiLogin1.token}`,
+        'X-Forwarded-For': isiIp,
+        'X-Device-Fingerprint': isiFp,
+      },
+      body: JSON.stringify({ currentPassword: 'IsihakaTemp2026!', newPassword: 'IsihakaPrivate2026!' }),
+    });
+    assert.equal(pwChangeRes.status, 200);
+
+    // 2. Director pushes a STALE PUT /api/state containing Isihaka's OLD temp pin & mustChangePassword: true
+    const dirLogin = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+        body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+      })
+    ).json();
+    const curState = await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${dirLogin.token}`, 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+      })
+    ).json();
+    const staleStaff = curState.state.data.staff.map((m) =>
+      m.id === 'staff-isihaka'
+        ? { ...m, pin: 'IsihakaTemp2026!', mustChangePassword: true, passwordUpdatedAt: 1000 }
+        : m
+    );
+    const stalePush = await fetch(`${BASE_URL}/api/state`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirLogin.token}`,
+        'X-Forwarded-For': dirIp,
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({
+        data: {
+          ...curState.state.data,
+          staff: staleStaff,
+          sales: [
+            ...(curState.state.data.sales || []),
+            {
+              id: 'sale-isi-own',
+              vehicleId: 'veh-1',
+              vehicleLabel: 'Toyota Harrier',
+              regNumber: 'T 999 AAA',
+              salesStaffId: 'staff-isihaka',
+              officeId: 'office-1',
+              customerName: 'Own Sale Client',
+              customerPhone: '+255711000111',
+              paymentType: 'Cash',
+              totalPriceTzs: 25000000,
+              depositTzs: 25000000,
+              approvalStatus: 'Approved',
+              createdAtDate: '2026-12-10',
+              createdAtTime: '12:00',
+              payments: [],
+            },
+          ],
+          leads: [
+            ...(curState.state.data.leads || []),
+            {
+              id: 'lead-isi-own',
+              salesStaffId: 'staff-isihaka',
+              officeId: 'office-1',
+              clientName: 'Own Lead Client',
+              clientPhone: '+255711000222',
+              interestedVehicle: 'Toyota RAV4',
+              budgetTzs: 30000000,
+              followUpDate: '2026-12-12',
+              status: 'New',
+              notes: '',
+              createdAtDate: '2026-12-10',
+            },
+          ],
+        },
+      }),
+    });
+    assert.equal(stalePush.status, 200);
+
+    // 3. Isihaka's NEW private password MUST still work (NOT overwritten!) and his own sale/lead MUST be visible!
+    const isiLogin2 = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+      body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaPrivate2026!' }),
+    });
+    assert.equal(isiLogin2.status, 200);
+    const isiLogin2Body = await isiLogin2.json();
+    const isiState = await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${isiLogin2Body.token}`, 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+      })
+    ).json();
+    const isiRecord = isiState.state.data.staff.find((s) => s.id === 'staff-isihaka');
+    assert.equal(isiRecord.mustChangePassword, false);
+    assert.equal(isiState.state.data.sales.some((s) => s.id === 'sale-isi-own'), true);
+    assert.equal(isiState.state.data.leads.some((l) => l.id === 'lead-isi-own'), true);
+
+    // 4. Trigger 4 wrong password attempts to lock Isihaka out, then Admin/IT resets password -> auto-unlocks immediately!
+    const lockIp = '10.10.0.63';
+    const lockFp = 'isi_locked_fp';
+    for (let i = 0; i < 4; i += 1) {
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': lockIp, 'X-Device-Fingerprint': lockFp },
+        body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: `WrongAttempt${i}!` }),
+      });
+    }
+    const lockedRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': lockIp, 'X-Device-Fingerprint': lockFp },
+      body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaPrivate2026!' }),
+    });
+    assert.equal(lockedRes.status, 429);
+
+    const adminReset = await fetch(`${BASE_URL}/api/admin/staff/reset-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirLogin.token}`,
+        'X-Forwarded-For': dirIp,
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({ staffId: 'staff-isihaka', newPassword: 'IsihakaUnlocked2026!' }),
+    });
+    assert.equal(adminReset.status, 200);
+    const resetBody = await adminReset.json();
+    assert.ok(resetBody.unlockedCount >= 1);
+
+    // Immediately after Admin/IT password reset, Isihaka signs in from the previously locked device/IP!
+    const unlockedLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': lockIp, 'X-Device-Fingerprint': lockFp },
+      body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaUnlocked2026!' }),
+    });
+    assert.equal(unlockedLogin.status, 200);
+  });
 });

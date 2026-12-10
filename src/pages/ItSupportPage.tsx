@@ -393,6 +393,9 @@ export function ItSupportPage({ section = 'support' }: ItSupportPageProps) {
         </div>
       )}
 
+      {/* Locked Accounts & Security Unlock Panel right at the top of IT Reset Password */}
+      {section === 'accounts' && <AdminSecurityPanel />}
+
       {/* Reset Password Section (Own Sidebar Page) */}
       {section === 'accounts' && (
       <div className="bg-white border border-[#E2E8F0] rounded-2xl p-5 space-y-4">
@@ -1116,7 +1119,7 @@ export function ItSupportPage({ section = 'support' }: ItSupportPageProps) {
       )}
 
       {/* Director / IT Access Unlock, 2FA Recovery & Backup Console */}
-      {(section === 'accounts' || section === 'support') && <AdminSecurityPanel />}
+      {section === 'support' && <AdminSecurityPanel />}
     </div>
   );
 }

@@ -884,6 +884,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const serverRevisionRef = useRef<number | null>(null);
   const skipNextAutoPushRef = useRef<boolean>(true);
+  const lastObservedStateRef = useRef<PersistedData>(state);
+  const autoPushPendingRef = useRef<boolean>(false);
   const [storageQuotaWarning, setStorageQuotaWarning] = useState<string | null>(
     () => initialBundle.loadError
   );
@@ -976,8 +978,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return { ok: true, message: 'Synced latest office updates.' };
   }, []);
 
-  // Automatic debounced cloud sync whenever a server-authenticated user modifies data (Railway multi-device sync)
+  // Immediately pull authoritative PostgreSQL state on page reload / reopen when already signed in
+  // so stale localStorage NEVER overwrites newer server passwords, attendance, or sales.
   useEffect(() => {
+    const token = getStoredServerToken();
+    if (!token || !state.currentUserId) return;
+    if (serverRevisionRef.current !== null) return;
+    void pullLatestFromSameOrigin();
+  }, [pullLatestFromSameOrigin, state.currentUserId]);
+
+  // Refresh latest server state automatically when returning to the browser tab (if no unsaved push is pending)
+  useEffect(() => {
+    const token = getStoredServerToken();
+    if (!token || !state.currentUserId) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && !autoPushPendingRef.current) {
+        void pullLatestFromSameOrigin();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [pullLatestFromSameOrigin, state.currentUserId]);
+
+  // Automatic debounced cloud sync whenever a server-authenticated user genuinely modifies data
+  useEffect(() => {
+    const stateChanged = state !== lastObservedStateRef.current;
+    lastObservedStateRef.current = state;
+
     const token = getStoredServerToken();
     if (!token || !state.currentUserId || state.staff.length === 0) return;
 
@@ -986,7 +1013,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    // Never push when effect re-ran only due to metadata (e.g. serverInitialized flipping)
+    // and never push blindly before we have hydrated serverRevisionRef from the server.
+    if (!stateChanged || serverRevisionRef.current === null) {
+      return;
+    }
+
     let cancelled = false;
+    autoPushPendingRef.current = true;
     const timer = window.setTimeout(async () => {
       if (cancelled) return;
       setCloudSyncStatus('syncing');
@@ -1005,9 +1039,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
           timeoutMs: 25_000,
         });
         if (cancelled) return;
+        autoPushPendingRef.current = false;
         if (res.ok) {
           if (typeof res.data?.revision === 'number') {
             serverRevisionRef.current = res.data.revision;
+          }
+          // Strip any transient passwordHash/pin from React memory immediately after server save
+          if (state.staff.some((s) => Boolean(s.passwordHash || s.pin))) {
+            skipNextAutoPushRef.current = true;
+            setState((prev) => ({
+              ...prev,
+              staff: prev.staff.map((s) => {
+                if (!s.passwordHash && !s.pin) return s;
+                const copy = { ...s };
+                delete copy.passwordHash;
+                delete copy.pin;
+                return copy;
+              }),
+            }));
           }
           setCloudSyncStatus('synced');
           setCloudSyncError(null);
@@ -1036,6 +1085,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           logWarn('AutoSync', `Auto-sync push returned HTTP ${res.status}: ${res.error}`);
         }
       } catch (err) {
+        autoPushPendingRef.current = false;
         if (!cancelled) {
           setCloudSyncStatus('error');
           setCloudSyncError('Offline or server unreachable — saved safely on this device.');
@@ -1046,6 +1096,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     return () => {
       cancelled = true;
+      autoPushPendingRef.current = false;
       window.clearTimeout(timer);
     };
   }, [notify, serverInitialized, state, wipeSharedBrowserCacheIfServerBacked]);
@@ -1262,8 +1313,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return;
     }
     try {
-      // Never persist active auth session in localStorage; sessionStorage handles expiring sessions
-      const serialized = JSON.stringify({ ...state, currentUserId: null });
+      // Never persist active auth session (or password hashes in server-backed mode) into localStorage
+      const isServerBacked = serverInitialized || Boolean(getStoredServerToken());
+      const safeStaff = isServerBacked
+        ? state.staff.map((m) => {
+            if (!m.passwordHash && !m.pin) return m;
+            const copy = { ...m };
+            delete copy.passwordHash;
+            delete copy.pin;
+            return copy;
+          })
+        : state.staff;
+      const serialized = JSON.stringify({ ...state, staff: safeStaff, currentUserId: null });
       localStorage.setItem(STORAGE_KEY, serialized);
       queueMicrotask(() => {
         setStorageQuotaWarning((prev) => (prev ? null : prev));
@@ -1620,13 +1681,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
         };
       }
 
-      const rateCheck = checkLoginRateLimit(normalized, fingerprint);
-      if (!rateCheck.allowed) {
-        return {
-          ok: false,
-          reason: `System locked after 4 incorrect password attempts. Try again in ${rateCheck.retryAfterMinutes} minute(s).`,
-          lockedSeconds: rateCheck.retryAfterSeconds,
-        };
+      // Only enforce local browser throttle before server call when running offline (no server).
+      // In server-backed mode, the server is the single source of truth so IT/Boss Unlock takes effect immediately!
+      if (!serverInitialized) {
+        const rateCheck = checkLoginRateLimit(normalized, fingerprint);
+        if (!rateCheck.allowed) {
+          return {
+            ok: false,
+            reason: `System locked after 4 incorrect password attempts. Try again in ${rateCheck.retryAfterMinutes} minute(s).`,
+            lockedSeconds: rateCheck.retryAfterSeconds,
+          };
+        }
       }
 
       // 1. Try same-origin backend authentication first when available (Railway / self-hosted)
@@ -1710,11 +1775,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       } else if (serverAuth.status === 401 || serverAuth.status === 403 || serverAuth.status === 429) {
         let lockedSeconds = serverAuth.data?.retryAfterSeconds;
-        if (serverAuth.status === 401) {
-          const fail = recordFailedLoginAttempt(normalized, fingerprint);
-          lockedSeconds = fail.lockedSeconds;
-        } else if (serverAuth.status === 429) {
+        if (serverAuth.status === 429) {
           lockedSeconds = forceDeviceLockout(fingerprint, normalized, lockedSeconds);
+        } else if (serverAuth.status === 401) {
+          // Server is authoritative (not locked yet) — clear any stale local lock so IT Unlock works immediately
+          clearFailedLoginAttempts(normalized, fingerprint);
+          lockedSeconds = 0;
         }
         return {
           ok: false,
@@ -1816,7 +1882,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         };
       }
     },
-    [appendActivity, notify, state.roles, state.staff]
+    [appendActivity, notify, serverInitialized, state.roles, state.staff]
   );
 
   const changeOwnPassword = useCallback(
@@ -2041,6 +2107,61 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return { ok: false, message: pwCheck.reason || 'Weak password.' };
       }
       try {
+        // Server-backed mode: reset password & unlock account directly on PostgreSQL via dedicated endpoint
+        if (serverInitialized || Boolean(getStoredServerToken())) {
+          const res = await apiRequest<{
+            ok?: boolean;
+            message?: string;
+            revision?: number;
+            activityLog?: ActivityLog;
+          }>('', '/api/admin/staff/reset-password', {
+            method: 'POST',
+            body: { staffId, newPassword: newPassword.trim() },
+            timeoutMs: 12_000,
+          });
+          if (!res.ok) {
+            return { ok: false, message: res.error || 'Could not reset password on server.' };
+          }
+          if (typeof res.data?.revision === 'number') {
+            serverRevisionRef.current = res.data.revision;
+          }
+          skipNextAutoPushRef.current = true;
+          const serverLog = res.data?.activityLog;
+          setState((prev) => ({
+            ...prev,
+            staff: prev.staff.map((s) =>
+              s.id === staffId
+                ? {
+                    ...s,
+                    hasPassword: true,
+                    pin: undefined,
+                    passwordHash: undefined,
+                    mustChangePassword: true,
+                    passwordResetRequestedAt: undefined,
+                  }
+                : s
+            ),
+            itTickets: prev.itTickets.map((t) =>
+              t.createdByStaffId === staffId &&
+              t.deviceOrTopic.startsWith('Password Reset Request:')
+                ? { ...t, status: 'Resolved' }
+                : t
+            ),
+            activityLogs: serverLog ? [serverLog, ...prev.activityLogs] : prev.activityLogs,
+          }));
+          clearFailedLoginAttempts(target.email);
+          if (target.username) clearFailedLoginAttempts(target.username);
+          notify({
+            title: 'Password Reset & Unlocked',
+            message:
+              res.data?.message ||
+              `New temporary password saved for ${target.fullName}. Share securely once.`,
+            tone: 'success',
+            recordInHistory: false,
+          });
+          return { ok: true, message: res.data?.message || 'Password reset saved.' };
+        }
+
         const nextHash = await hashPassword(newPassword.trim());
         const log = appendActivity(
           currentUser.id,
@@ -2056,6 +2177,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ? {
                   ...s,
                   passwordHash: nextHash,
+                  passwordUpdatedAt: Date.now(),
                   hasPassword: true,
                   pin: undefined,
                   mustChangePassword: true,
@@ -2085,7 +2207,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return { ok: false, message: 'Could not save new password. Please retry.' };
       }
     },
-    [appendActivity, currentUser, hasPermission, notify, state.staff]
+    [appendActivity, currentUser, hasPermission, notify, serverInitialized, state.staff]
   );
 
   const startTwoFactorSetup = useCallback(async () => {
@@ -2531,6 +2653,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           phone: cleanPhone,
           email: cleanEmail,
           passwordHash,
+          passwordUpdatedAt: Date.now(),
           hasPassword: true,
           mustChangePassword: true,
           status: 'Active',
