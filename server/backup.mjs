@@ -151,8 +151,30 @@ export function pruneOldLocalBackups(backupDir, keepCount = 30) {
   }
 }
 
+export async function mirrorDocumentToS3IfConfigured(docRecord, logServer = null) {
+  const s3 = getOffsiteConfig();
+  if (!s3.configured || !docRecord?.id || !docRecord?.dataBase64) return false;
+  try {
+    const bodyBuffer = Buffer.from(JSON.stringify(docRecord), 'utf8');
+    await uploadBackupToS3Compatible({
+      ...s3,
+      objectKey: `documents/${docRecord.id}.json`,
+      bodyBuffer,
+      contentType: 'application/json',
+    });
+    return true;
+  } catch (err) {
+    if (logServer) {
+      logServer('WARN', 'DocMirror', `Failed to mirror document ${docRecord.id} to R2`, err);
+    }
+    return false;
+  }
+}
+
 export async function createEncryptedServerBackup({
   db,
+  documents = null,
+  invoices = null,
   backupDir,
   encryptionKey,
   keepCount = 30,
@@ -164,7 +186,14 @@ export async function createEncryptedServerBackup({
   const fileName = encrypted
     ? `bingwa-backup-${stamp}.enc.json`
     : `bingwa-backup-${stamp}.json`;
-  const payload = encrypted ? encryptBackupPayload(db, encryptionKey) : db;
+  const bundle = {
+    backupSchemaVersion: 2,
+    createdAt: new Date().toISOString(),
+    workspaceState: db,
+    documents: documents || {},
+    invoices: Array.isArray(invoices) ? invoices : [],
+  };
+  const payload = encrypted ? encryptBackupPayload(bundle, encryptionKey) : bundle;
   const serialized = JSON.stringify(payload, null, 2);
   const backupPath = path.join(backupDir, fileName);
 

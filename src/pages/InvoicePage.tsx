@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Download, Printer, RefreshCw } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useNotifications } from '../context/NotificationContext';
+import { apiRequest } from '../utils/apiClient';
 import {
   downloadInvoicePdf,
   formatInvoiceAmount,
@@ -12,9 +13,39 @@ import {
   type InvoiceDocumentData,
 } from '../utils/invoicePdf';
 
+interface ArchivedInvoiceRecord {
+  id: string;
+  invoiceNo: string;
+  invoiceDate: string;
+  clientName: string;
+  clientPhone: string;
+  carName: string;
+  chassisNo: string;
+  amountTzs: number;
+  issuedByName: string;
+  createdAt: string;
+}
+
 export function InvoicePage() {
-  const { vehicles, dealFiles, logCustomActivity } = useApp();
+  const { vehicles, dealFiles, serverConnected, logCustomActivity } = useApp();
   const { notify } = useNotifications();
+  const [archivedInvoices, setArchivedInvoices] = useState<ArchivedInvoiceRecord[]>([]);
+
+  useEffect(() => {
+    if (!serverConnected) return;
+    let active = true;
+    void apiRequest<{ ok?: boolean; invoices?: ArchivedInvoiceRecord[] }>('', '/api/invoices', {
+      method: 'GET',
+      timeoutMs: 12_000,
+    }).then((res) => {
+      if (active && res.ok && Array.isArray(res.data?.invoices)) {
+        setArchivedInvoices(res.data.invoices);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [serverConnected]);
 
   const [invoiceDate, setInvoiceDate] = useState<string>(() => formatTodayInvoiceDate());
   const [invoiceNo, setInvoiceNo] = useState<string>(() => generateInvoiceNumber());
@@ -72,20 +103,50 @@ export function InvoicePage() {
     }
   };
 
+  const archiveInvoiceToServer = async (data: InvoiceDocumentData) => {
+    if (!serverConnected) return;
+    const res = await apiRequest<{ ok?: boolean; invoice?: ArchivedInvoiceRecord }>(
+      '',
+      '/api/invoices',
+      {
+        method: 'POST',
+        body: {
+          invoiceNo: data.invoiceNo,
+          invoiceDate: data.invoiceDate,
+          clientName: data.clientName,
+          clientPhone: data.clientPhone,
+          clientAddress: data.clientAddress,
+          carName: data.carName,
+          chassisNo: data.chassisNo,
+          carYear: data.year,
+          carColor: data.color,
+          amountTzs: data.amountTzs,
+          extraDescription: data.extraDescription || '',
+        },
+        timeoutMs: 15_000,
+      }
+    );
+    if (res.ok && res.data?.invoice) {
+      const saved = res.data.invoice;
+      setArchivedInvoices((prev) => [saved, ...prev.filter((i) => i.id !== saved.id)]);
+    }
+  };
+
   const handleDownloadPdf = async () => {
     if (busyAction) return;
     setBusyAction('pdf');
     try {
       const data = buildPayload();
       const fileName = await downloadInvoicePdf(data);
+      await archiveInvoiceToServer(data);
       logCustomActivity(
         'Document',
         `Downloaded invoice PDF (${data.invoiceNo})`,
         `Client: ${data.clientName || 'N/A'} • Amount: TZS ${formatInvoiceAmount(data.amountTzs)} • Car: ${data.carName || 'N/A'}`
       );
       notify({
-        title: 'Invoice Downloaded',
-        message: `Saved ${fileName}`,
+        title: 'Invoice Saved & Downloaded',
+        message: `Saved ${fileName} and archived in official invoice register.`,
         tone: 'success',
         recordInHistory: false,
       });
@@ -106,6 +167,7 @@ export function InvoicePage() {
     setBusyAction('print');
     try {
       const data = buildPayload();
+      await archiveInvoiceToServer(data);
       await printInvoiceSheet(data);
       logCustomActivity(
         'Document',
@@ -553,6 +615,49 @@ export function InvoicePage() {
           </div>
         </div>
       </div>
+
+      {/* Collapsible Official Issued Invoices Register (Never Printed) */}
+      {archivedInvoices.length > 0 && (
+        <details className="no-print max-w-[794px] mx-auto bg-white border border-[#E2E8F0] rounded-xl p-3.5 text-xs">
+          <summary className="cursor-pointer font-bold text-[#0F172A] select-none">
+            Issued Invoices Register ({archivedInvoices.length} Archived)
+          </summary>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left border-collapse min-w-[560px]">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] text-[10px] uppercase text-[#64748B]">
+                  <th className="py-1.5 pr-3">Invoice No</th>
+                  <th className="py-1.5 pr-3">Date</th>
+                  <th className="py-1.5 pr-3">Client</th>
+                  <th className="py-1.5 pr-3">Vehicle / Chassis</th>
+                  <th className="py-1.5 pr-3 text-right">Amount (TZS)</th>
+                  <th className="py-1.5 text-right">Issued By</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {archivedInvoices.slice(0, 30).map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="py-1.5 pr-3 font-mono font-semibold text-[#0F172A]">
+                      {inv.invoiceNo}
+                    </td>
+                    <td className="py-1.5 pr-3 text-[#475569]">{inv.invoiceDate}</td>
+                    <td className="py-1.5 pr-3 font-medium text-[#0F172A]">
+                      {inv.clientName || '-'}
+                    </td>
+                    <td className="py-1.5 pr-3 text-[#475569]">
+                      {inv.carName || '-'} {inv.chassisNo ? `(${inv.chassisNo})` : ''}
+                    </td>
+                    <td className="py-1.5 pr-3 text-right font-bold text-[#0F172A] tabular-nums">
+                      {formatInvoiceAmount(inv.amountTzs)}
+                    </td>
+                    <td className="py-1.5 text-right text-[#64748B]">{inv.issuedByName}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
     </div>
   );
 }

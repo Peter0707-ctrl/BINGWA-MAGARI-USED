@@ -516,6 +516,26 @@ export function AppLayout({
           </div>
         )}
 
+        {/* Cloud Sync / Weak-Network Alert Banner (Zero Silent Data Loss) */}
+        {serverConnected && (cloudSyncStatus === 'error' || cloudSyncStatus === 'conflict') && (
+          <div className="no-print bg-[#FEF2F2] border-b border-[#FCA5A5] px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#991B1B]">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-[#DC2626]" />
+              <span>
+                {cloudSyncError ||
+                  'Connection interrupted — waiting to save your latest changes to the office server.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void pullLatestFromSameOrigin()}
+              className="px-3 py-1 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold cursor-pointer"
+            >
+              Sync Now
+            </button>
+          </div>
+        )}
+
         {/* Storage Quota Alert Banner (Never Fail Silently) */}
         {storageQuotaWarning && (
           <div className="no-print bg-[#FEF2F2] border-b border-[#FCA5A5] px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 text-xs text-[#991B1B]">

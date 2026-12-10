@@ -15,6 +15,8 @@ import {
   collectVaultDocIdsFromObject,
   deleteRecordFromVault,
   exportAllVaultDocuments,
+  flushPendingDocumentUploads,
+  getPendingDocumentUploadCount,
   importVaultDocuments,
   migrateDataUrlToVault,
   pruneOrphanVaultDocuments,
@@ -906,25 +908,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [serverInitialized]);
 
   // Detect if a same-origin Railway / Node backend server is initialized and whether Turnstile is active
+  // (12s timeout + automatic 1x retry so slow/fluctuating 3G never misdetects server as offline)
   useEffect(() => {
     let cancelled = false;
-    apiRequest<{ ok?: boolean; initialized?: boolean; turnstileSiteKey?: string | null }>(
-      '',
-      '/api/auth/status',
-      {
-        method: 'GET',
-        token: null,
-        timeoutMs: 4000,
+    const probeStatus = async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (cancelled) return;
+        const res = await apiRequest<{
+          ok?: boolean;
+          initialized?: boolean;
+          turnstileSiteKey?: string | null;
+        }>('', '/api/auth/status', {
+          method: 'GET',
+          token: null,
+          timeoutMs: 12_000,
+        });
+        if (cancelled) return;
+        if (res.ok && res.data) {
+          if (res.data.initialized) {
+            setServerInitialized(true);
+          }
+          if (typeof res.data.turnstileSiteKey === 'string' && res.data.turnstileSiteKey.trim()) {
+            setTurnstileSiteKey(res.data.turnstileSiteKey.trim());
+          }
+          return;
+        }
+        if (attempt === 0) {
+          await new Promise((r) => window.setTimeout(r, 1500));
+        }
       }
-    ).then((res) => {
-      if (cancelled || !res.ok || !res.data) return;
-      if (res.data.initialized) {
-        setServerInitialized(true);
-      }
-      if (typeof res.data.turnstileSiteKey === 'string' && res.data.turnstileSiteKey.trim()) {
-        setTurnstileSiteKey(res.data.turnstileSiteKey.trim());
-      }
-    });
+    };
+    void probeStatus();
     return () => {
       cancelled = true;
     };
@@ -1000,7 +1014,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [pullLatestFromSameOrigin, state.currentUserId]);
 
-  // Automatic debounced cloud sync whenever a server-authenticated user genuinely modifies data
+  // Warn before closing/reloading browser tab if unsaved changes or document uploads are still in flight
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (
+        autoPushPendingRef.current ||
+        cloudSyncStatus === 'syncing' ||
+        cloudSyncStatus === 'error' ||
+        cloudSyncStatus === 'conflict' ||
+        getPendingDocumentUploadCount() > 0
+      ) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [cloudSyncStatus]);
+
+  // Automatic debounced cloud sync with smart 409 Conflict auto-merge & weak-network exponential retry
   useEffect(() => {
     const stateChanged = state !== lastObservedStateRef.current;
     lastObservedStateRef.current = state;
@@ -1013,39 +1045,91 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    // Never push when effect re-ran only due to metadata (e.g. serverInitialized flipping)
-    // and never push blindly before we have hydrated serverRevisionRef from the server.
     if (!stateChanged || serverRevisionRef.current === null) {
       return;
     }
 
     let cancelled = false;
+    let retryTimer: number | null = null;
     autoPushPendingRef.current = true;
-    const timer = window.setTimeout(async () => {
+
+    const mergeCollectionsForConflict = (
+      localData: PersistedData,
+      remoteData: Partial<PersistedData>
+    ): PersistedData => {
+      const mergeById = <T extends { id: string }>(
+        localArr: T[] | undefined,
+        remoteArr: T[] | undefined
+      ): T[] => {
+        const localList = Array.isArray(localArr) ? localArr : [];
+        const remoteList = Array.isArray(remoteArr) ? remoteArr : [];
+        const localById = new Map(localList.map((i) => [i.id, i]));
+        const out: T[] = [];
+        const seen = new Set<string>();
+        for (const item of localList) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          out.push(item);
+        }
+        for (const item of remoteList) {
+          if (seen.has(item.id) || localById.has(item.id)) continue;
+          seen.add(item.id);
+          out.push(item);
+        }
+        return out;
+      };
+
+      const normalizedRemote = normalizePersistedData(remoteData, localData.currentUserId);
+      return {
+        ...normalizedRemote,
+        currentUserId: localData.currentUserId,
+        vehicles: mergeById(localData.vehicles, normalizedRemote.vehicles),
+        sales: mergeById(localData.sales, normalizedRemote.sales),
+        dealFiles: mergeById(localData.dealFiles, normalizedRemote.dealFiles),
+        leads: mergeById(localData.leads, normalizedRemote.leads),
+        expenses: mergeById(localData.expenses, normalizedRemote.expenses),
+        itTickets: mergeById(localData.itTickets, normalizedRemote.itTickets),
+        appointments: mergeById(localData.appointments, normalizedRemote.appointments),
+        officeTasks: mergeById(localData.officeTasks, normalizedRemote.officeTasks),
+        visitors: mergeById(localData.visitors, normalizedRemote.visitors),
+        itAssets: mergeById(localData.itAssets, normalizedRemote.itAssets),
+        garageJobs: mergeById(localData.garageJobs, normalizedRemote.garageJobs),
+        afterSalesLogs: mergeById(localData.afterSalesLogs, normalizedRemote.afterSalesLogs),
+        reconciliations: mergeById(localData.reconciliations, normalizedRemote.reconciliations),
+        activityLogs: mergeById(localData.activityLogs, normalizedRemote.activityLogs),
+        // Always keep authoritative server attendance & staff passwords on conflict
+        attendance: normalizedRemote.attendance,
+        staff: normalizedRemote.staff,
+      };
+    };
+
+    const pushStateToServer = async (
+      payloadState: PersistedData,
+      attemptNumber: number,
+      conflictRetriesLeft: number
+    ) => {
       if (cancelled) return;
       setCloudSyncStatus('syncing');
       try {
-        const referencedIds = collectVaultDocIdsFromObject(state);
-        const vaultDocuments = await exportAllVaultDocuments(referencedIds);
+        // Flush any legal documents queued during weak 3G BEFORE saving metadata
+        await flushPendingDocumentUploads();
         const res = await apiRequest<{ ok?: boolean; revision?: number }>('', '/api/state', {
           method: 'PUT',
           token,
           body: {
             expectedRevision: serverRevisionRef.current ?? undefined,
             syncedAt: new Date().toISOString(),
-            data: { ...state, currentUserId: null },
-            vaultDocuments,
+            data: { ...payloadState, currentUserId: null },
           },
           timeoutMs: 25_000,
         });
         if (cancelled) return;
-        autoPushPendingRef.current = false;
         if (res.ok) {
+          autoPushPendingRef.current = false;
           if (typeof res.data?.revision === 'number') {
             serverRevisionRef.current = res.data.revision;
           }
-          // Strip any transient passwordHash/pin from React memory immediately after server save
-          if (state.staff.some((s) => Boolean(s.passwordHash || s.pin))) {
+          if (payloadState.staff.some((s) => Boolean(s.passwordHash || s.pin))) {
             skipNextAutoPushRef.current = true;
             setState((prev) => ({
               ...prev,
@@ -1060,10 +1144,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           setCloudSyncStatus('synced');
           setCloudSyncError(null);
-        } else if (res.status === 409) {
+          return;
+        }
+
+        if (res.status === 409 && conflictRetriesLeft > 0) {
+          // Smart Auto-Merge: pull newest revision, preserve local changes on top, and retry cleanly!
+          const latestRes = await apiRequest<{
+            state?: { revision?: number; data?: Partial<PersistedData> } | Partial<PersistedData>;
+          }>('', '/api/state', { method: 'GET', token, timeoutMs: 20_000 });
+          if (cancelled) return;
+          if (latestRes.ok && latestRes.data?.state) {
+            const raw = latestRes.data.state;
+            const remoteInner = ('data' in raw && raw.data ? raw.data : raw) as Partial<PersistedData>;
+            if ('revision' in raw && typeof raw.revision === 'number') {
+              serverRevisionRef.current = raw.revision;
+            }
+            const merged = mergeCollectionsForConflict(payloadState, remoteInner);
+            skipNextAutoPushRef.current = true;
+            setState(merged);
+            await pushStateToServer(merged, attemptNumber, conflictRetriesLeft - 1);
+            return;
+          }
+        }
+
+        if (res.status === 409) {
+          autoPushPendingRef.current = false;
           setCloudSyncStatus('conflict');
-          setCloudSyncError('Another staff member saved newer changes on the server.');
-        } else if (res.status === 401 || res.status === 403) {
+          setCloudSyncError('Another staff member saved newer changes. Tap Sync to merge.');
+          return;
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          autoPushPendingRef.current = false;
           setStoredServerToken(null);
           clearActiveSession();
           wipeSharedBrowserCacheIfServerBacked();
@@ -1079,25 +1191,68 @@ export function AppProvider({ children }: { children: ReactNode }) {
             tone: 'warning',
             recordInHistory: false,
           });
-        } else {
-          setCloudSyncStatus('error');
-          setCloudSyncError(res.error || 'Cloud sync paused (saved safely offline on this device).');
-          logWarn('AutoSync', `Auto-sync push returned HTTP ${res.status}: ${res.error}`);
+          return;
         }
-      } catch (err) {
-        autoPushPendingRef.current = false;
-        if (!cancelled) {
+
+        // Transient network / gateway failure -> automatic exponential retry (3s -> 8s -> 15s)
+        if (res.status === 0 || res.status >= 500) {
+          const delays = [3000, 8000, 15000];
+          const delayMs = delays[Math.min(attemptNumber, delays.length - 1)];
           setCloudSyncStatus('error');
-          setCloudSyncError('Offline or server unreachable — saved safely on this device.');
-          logWarn('AutoSync', 'Background server push failed', err);
+          setCloudSyncError(
+            `Weak network — retrying save automatically (${Math.round(delayMs / 1000)}s)... Do not close this tab.`
+          );
+          if (attemptNumber < 4) {
+            retryTimer = window.setTimeout(() => {
+              void pushStateToServer(payloadState, attemptNumber + 1, conflictRetriesLeft);
+            }, delayMs);
+            return;
+          }
+        }
+
+        autoPushPendingRef.current = false;
+        setCloudSyncStatus('error');
+        setCloudSyncError(res.error || 'Cloud sync paused — click Retry Save when internet stabilizes.');
+        logWarn('AutoSync', `Auto-sync push returned HTTP ${res.status}: ${res.error}`);
+      } catch (err) {
+        if (cancelled) return;
+        const delays = [3000, 8000, 15000];
+        const delayMs = delays[Math.min(attemptNumber, delays.length - 1)];
+        setCloudSyncStatus('error');
+        setCloudSyncError(
+          `Connection interrupted — retrying save automatically (${Math.round(delayMs / 1000)}s)...`
+        );
+        if (attemptNumber < 4) {
+          retryTimer = window.setTimeout(() => {
+            void pushStateToServer(payloadState, attemptNumber + 1, conflictRetriesLeft);
+          }, delayMs);
+        } else {
+          autoPushPendingRef.current = false;
+          logWarn('AutoSync', 'Background server push failed after retries', err);
         }
       }
-    }, 1200);
+    };
+
+    const onOnlineRetry = () => {
+      if (cancelled || !autoPushPendingRef.current) return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      void pushStateToServer(state, 0, 2);
+    };
+    window.addEventListener('online', onOnlineRetry);
+
+    const timer = window.setTimeout(() => {
+      void pushStateToServer(state, 0, 2);
+    }, 1000);
 
     return () => {
       cancelled = true;
       autoPushPendingRef.current = false;
+      window.removeEventListener('online', onOnlineRetry);
       window.clearTimeout(timer);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
   }, [notify, serverInitialized, state, wipeSharedBrowserCacheIfServerBacked]);
 
@@ -1694,8 +1849,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // 1. Try same-origin backend authentication first when available (Railway / self-hosted)
-      const serverAuth = await apiRequest<{
+      // 1. Try same-origin backend authentication first (20s timeout + automatic 1x retry for weak/fluctuating 3G)
+      const loginPayload = meta?.challengeToken
+        ? {
+            challengeToken: meta.challengeToken,
+            totpCode: (meta.totpCode || '').trim(),
+            website: meta?.honeypot || '',
+          }
+        : {
+            identifier: identifier.trim(),
+            password: password.trim(),
+            website: meta?.honeypot || '',
+            turnstileToken: meta?.turnstileToken || undefined,
+            totpCode: meta?.totpCode ? meta.totpCode.trim() : undefined,
+          };
+
+      let serverAuth = await apiRequest<{
         ok?: boolean;
         token?: string;
         userId?: string;
@@ -1706,21 +1875,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }>('', '/api/auth/login', {
         method: 'POST',
         token: null,
-        body: meta?.challengeToken
-          ? {
-              challengeToken: meta.challengeToken,
-              totpCode: (meta.totpCode || '').trim(),
-              website: meta?.honeypot || '',
-            }
-          : {
-              identifier: identifier.trim(),
-              password: password.trim(),
-              website: meta?.honeypot || '',
-              turnstileToken: meta?.turnstileToken || undefined,
-              totpCode: meta?.totpCode ? meta.totpCode.trim() : undefined,
-            },
-        timeoutMs: 6000,
+        body: loginPayload,
+        timeoutMs: 20_000,
       });
+
+      // Automatic single retry on transient network drop / slow 3G timeout
+      if (serverAuth.status === 0) {
+        await new Promise((r) => window.setTimeout(r, 1200));
+        serverAuth = await apiRequest<{
+          ok?: boolean;
+          token?: string;
+          userId?: string;
+          retryAfterSeconds?: number;
+          requiresTwoFactor?: boolean;
+          challengeToken?: string;
+          accountLabel?: string;
+        }>('', '/api/auth/login', {
+          method: 'POST',
+          token: null,
+          body: loginPayload,
+          timeoutMs: 20_000,
+        });
+      }
 
       if (serverAuth.ok && serverAuth.data?.requiresTwoFactor && serverAuth.data?.challengeToken) {
         return {
@@ -1735,7 +1911,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setServerInitialized(true);
         setStoredServerToken(serverAuth.data.token);
         clearFailedLoginAttempts(normalized, fingerprint);
-        const stateRes = await apiRequest<{
+        let stateRes = await apiRequest<{
           state?:
             | {
                 revision?: number;
@@ -1743,7 +1919,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 vaultDocuments?: Record<string, ExportedVaultDocument>;
               }
             | Partial<PersistedData>;
-        }>('', '/api/state', { method: 'GET', token: serverAuth.data.token });
+        }>('', '/api/state', { method: 'GET', token: serverAuth.data.token, timeoutMs: 20_000 });
+        if (stateRes.status === 0) {
+          await new Promise((r) => window.setTimeout(r, 1000));
+          stateRes = await apiRequest<{
+            state?:
+              | {
+                  revision?: number;
+                  data?: Partial<PersistedData>;
+                  vaultDocuments?: Record<string, ExportedVaultDocument>;
+                }
+              | Partial<PersistedData>;
+          }>('', '/api/state', { method: 'GET', token: serverAuth.data.token, timeoutMs: 20_000 });
+        }
         if (stateRes.ok && stateRes.data?.state) {
           const rawState = stateRes.data.state;
           const payload = (
@@ -1773,12 +1961,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
             return { ok: true };
           }
         }
+        return {
+          ok: false,
+          reason:
+            'Signed in, but weak internet interrupted loading your workspace. Tap Sign In again to continue.',
+        };
       } else if (serverAuth.status === 401 || serverAuth.status === 403 || serverAuth.status === 429) {
         let lockedSeconds = serverAuth.data?.retryAfterSeconds;
         if (serverAuth.status === 429) {
           lockedSeconds = forceDeviceLockout(fingerprint, normalized, lockedSeconds);
         } else if (serverAuth.status === 401) {
-          // Server is authoritative (not locked yet) — clear any stale local lock so IT Unlock works immediately
           clearFailedLoginAttempts(normalized, fingerprint);
           lockedSeconds = 0;
         }
@@ -1786,6 +1978,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ok: false,
           reason: serverAuth.error || 'Invalid username or password.',
           lockedSeconds,
+        };
+      } else if (serverAuth.status === 0 && (serverInitialized || state.staff.length === 0)) {
+        // Weak or dropped internet: NEVER fall through to empty local list & NEVER deduct a login attempt!
+        return {
+          ok: false,
+          reason:
+            'Weak or unstable internet connection — could not reach the office server. Wait a moment and tap Sign In again (no attempt was deducted).',
+        };
+      } else if (serverAuth.status >= 500) {
+        return {
+          ok: false,
+          reason:
+            serverAuth.error ||
+            'Office server is temporarily busy. Please try again in a few seconds.',
         };
       }
 
@@ -2629,6 +2835,61 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
 
       try {
+        const resolvedOfficeId = input.officeId || state.offices[0]?.id || '';
+        const role = state.roles.find((r) => r.id === input.roleId);
+
+        // Server-backed mode: commit new staff account directly to PostgreSQL via POST /api/admin/staff/create
+        // BEFORE showing credentials, so new users can ALWAYS log in immediately (even when created by IT Support)!
+        if (serverInitialized || Boolean(getStoredServerToken())) {
+          const res = await apiRequest<{
+            ok?: boolean;
+            staff?: StaffMember;
+            activityLog?: ActivityLog;
+            revision?: number;
+          }>('', '/api/admin/staff/create', {
+            method: 'POST',
+            body: {
+              fullName: cleanName,
+              username: cleanUsername,
+              deskLabel: sanitizeText(input.deskLabel || '', 80),
+              roleId: input.roleId,
+              officeId: resolvedOfficeId,
+              phone: cleanPhone,
+              email: cleanEmail,
+              password: issuedPassword,
+            },
+            timeoutMs: 18_000,
+          });
+          if (!res.ok || !res.data?.staff) {
+            notify({
+              title: 'Account Creation Failed',
+              message:
+                res.error ||
+                'Could not save new staff account to the server. Check your internet and try again.',
+              tone: 'danger',
+            });
+            return null;
+          }
+          if (typeof res.data.revision === 'number') {
+            serverRevisionRef.current = res.data.revision;
+          }
+          skipNextAutoPushRef.current = true;
+          const savedStaff = res.data.staff;
+          const serverLog = res.data.activityLog;
+          setState((prev) => ({
+            ...prev,
+            staff: [savedStaff, ...prev.staff.filter((s) => s.id !== savedStaff.id)],
+            activityLogs: serverLog ? [serverLog, ...prev.activityLogs] : prev.activityLogs,
+          }));
+          notify({
+            title: 'Staff Account Created & Saved',
+            message: `${savedStaff.fullName} saved to database (${role?.name || 'Staff'}). Copy the login details from the banner.`,
+            tone: 'success',
+            recordInHistory: false,
+          });
+          return { staff: savedStaff, issuedPassword };
+        }
+
         const passwordHash = await hashPassword(issuedPassword);
         const existingSalesCount = state.staff.filter((s) => s.roleId === 'role-sales').length;
         const existingInspectorCount = state.staff.filter(
@@ -2642,7 +2903,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
             ? `Inspector ${existingInspectorCount + 1}`
             : undefined);
 
-        const resolvedOfficeId = input.officeId || state.offices[0]?.id || '';
         const newStaff: StaffMember = {
           id: createId('staff'),
           fullName: cleanName,
@@ -2659,7 +2919,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
           status: 'Active',
           joinedDate: getLocalTodayIso(),
         };
-        const role = state.roles.find((r) => r.id === input.roleId);
         const log = appendActivity(
           currentUser.id,
           resolvedOfficeId,
@@ -2689,7 +2948,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [appendActivity, currentUser, hasPermission, notify, state.offices, state.roles, state.staff]
+    [appendActivity, currentUser, hasPermission, notify, serverInitialized, state.offices, state.roles, state.staff]
   );
 
   const updateStaffMember = useCallback(
@@ -6686,19 +6945,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setStoredServerToken(null);
       await clearVaultDatabase();
       setStorageQuotaWarning(null);
-      setServerInitialized(false);
+      // Only return to First-Run Setup in pure local offline mode; in cloud server mode, keep serverInitialized=true
+      if (!serverInitialized) {
+        setServerInitialized(false);
+      }
       setState({
         ...empty,
         currentUserId: null,
       });
       seedNotifications([]);
       notify({
-        title: 'Factory Reset Complete',
-        message: 'Local workspace and document vault cleared. Complete First-Run Setup to begin.',
+        title: serverInitialized ? 'Local Device Cache Cleared' : 'Factory Reset Complete',
+        message: serverInitialized
+          ? 'Local browser cache cleared and signed out. Your PostgreSQL office database remains safely intact.'
+          : 'Local workspace and document vault cleared. Complete First-Run Setup to begin.',
         tone: 'warning',
         recordInHistory: false,
       });
-      return { ok: true, message: 'Workspace reset complete.' };
+      return {
+        ok: true,
+        message: serverInitialized
+          ? 'Local cache cleared (PostgreSQL server data preserved).'
+          : 'Workspace reset complete.',
+      };
     },
     [currentRole?.id, currentUser, hasPermission, notify, seedNotifications, serverInitialized]
   );

@@ -838,9 +838,10 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.equal(rawDiskText.includes('Harrier'), false);
     assert.equal(rawDiskText.includes('25000000'), false);
 
-    // Decryption round-trip restores intact data
+    // Decryption round-trip restores intact data (v2 bundle with workspaceState + documents + invoices)
     const decrypted = decryptBackupPayload(JSON.parse(rawDiskText), TEST_BACKUP_KEY);
-    assert.equal(decrypted.data.vehicles[0].buyingPriceTzs, 25000000);
+    const workspaceRoot = decrypted.workspaceState || decrypted;
+    assert.equal(workspaceRoot.data.vehicles[0].buyingPriceTzs, 25000000);
   });
 
   it('catches automated bots via honeypot (403) and blocks cross-origin CSRF requests (403)', async () => {
@@ -1385,5 +1386,297 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaUnlocked2026!' }),
     });
     assert.equal(unlockedLogin.status, 200);
+  });
+
+  it('archives immutable Police/TRA documents with SHA-256 outside PUT /api/state so other staff can never wipe them', async () => {
+    const isiIp = '10.10.0.70';
+    const isiFp = 'isi_doc_vault_fp';
+    const isiLogin = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+        body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaUnlocked2026!' }),
+      })
+    ).json();
+
+    const originalBytes = Buffer.from('OFFICIAL-POLICE-INTERPOL-CLEARANCE-PDF-BYTES-2026');
+    const uploadRes = await fetch(`${BASE_URL}/api/documents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${isiLogin.token}`,
+        'X-Forwarded-For': isiIp,
+        'X-Device-Fingerprint': isiFp,
+      },
+      body: JSON.stringify({
+        id: 'doc_police_evidence_001',
+        fileName: 'police-clearance.pdf',
+        mimeType: 'application/pdf',
+        encoding: 'raw',
+        dataBase64: originalBytes.toString('base64'),
+      }),
+    });
+    assert.equal(uploadRes.status, 201);
+    const uploadBody = await uploadRes.json();
+    assert.equal(uploadBody.ok, true);
+    assert.equal(uploadBody.sha256Hex.length, 64);
+
+    // Attempt to tamper/overwrite existing doc ID with altered bytes -> immutable (keeps original SHA-256!)
+    const tamperRes = await fetch(`${BASE_URL}/api/documents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${isiLogin.token}`,
+        'X-Forwarded-For': isiIp,
+        'X-Device-Fingerprint': isiFp,
+      },
+      body: JSON.stringify({
+        id: 'doc_police_evidence_001',
+        fileName: 'fake.pdf',
+        mimeType: 'application/pdf',
+        encoding: 'raw',
+        dataBase64: Buffer.from('TAMPERED-BYTES').toString('base64'),
+      }),
+    });
+    assert.equal(tamperRes.status, 201);
+    const tamperBody = await tamperRes.json();
+    assert.equal(tamperBody.sha256Hex, uploadBody.sha256Hex);
+
+    // Another sales agent pushes PUT /api/state with empty vaultDocuments -> MUST NOT wipe Isihaka's document!
+    const s2Ip = '10.10.0.71';
+    const s2Fp = 's2_doc_check_fp';
+    const s2Login = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': s2Ip, 'X-Device-Fingerprint': s2Fp },
+        body: JSON.stringify({ identifier: 'sales2', password: 'PrivateSales2026!' }),
+      })
+    ).json();
+    const s2State = await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${s2Login.token}`, 'X-Forwarded-For': s2Ip, 'X-Device-Fingerprint': s2Fp },
+      })
+    ).json();
+    // GET /api/state must NOT leak raw vaultDocuments across users
+    assert.equal(s2State.state.vaultDocuments, undefined);
+
+    const s2Put = await fetch(`${BASE_URL}/api/state`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${s2Login.token}`,
+        'X-Forwarded-For': s2Ip,
+        'X-Device-Fingerprint': s2Fp,
+      },
+      body: JSON.stringify({ data: s2State.state.data, vaultDocuments: {} }),
+    });
+    assert.equal(s2Put.status, 200);
+
+    // Document is still 100% intact for Director/Isihaka and forbidden for unrelated sales2
+    const s2FetchDoc = await fetch(`${BASE_URL}/api/documents/doc_police_evidence_001`, {
+      headers: { Authorization: `Bearer ${s2Login.token}`, 'X-Forwarded-For': s2Ip, 'X-Device-Fingerprint': s2Fp },
+    });
+    assert.equal(s2FetchDoc.status, 403);
+
+    const isiFetchDoc = await fetch(`${BASE_URL}/api/documents/doc_police_evidence_001`, {
+      headers: { Authorization: `Bearer ${isiLogin.token}`, 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+    });
+    assert.equal(isiFetchDoc.status, 200);
+    const isiDocBody = await isiFetchDoc.json();
+    assert.equal(isiDocBody.document.sha256Hex, uploadBody.sha256Hex);
+    assert.equal(Buffer.from(isiDocBody.document.dataBase64, 'base64').toString('utf8'), originalBytes.toString('utf8'));
+  });
+
+  it('allows IT Support to provision new staff directly via /api/admin/staff/create and supports Tanzanian 07... / +2557... phone login', async () => {
+    const dirIp = '10.10.0.72';
+    const dirFp = 'dir_it_prov_fp';
+    const dirLogin = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+        body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+      })
+    ).json();
+
+    // Director creates an IT Support account via direct /api/admin/staff/create
+    const createIt = await fetch(`${BASE_URL}/api/admin/staff/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirLogin.token}`,
+        'X-Forwarded-For': dirIp,
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({
+        fullName: 'Amina IT Officer',
+        email: 'amina.it@bingwamagariused.com',
+        phone: '+255 754 222 333',
+        roleId: 'role-it',
+        officeId: 'office-1',
+        password: 'ItOfficer2026!',
+      }),
+    });
+    assert.equal(createIt.status, 201);
+
+    // IT Support logs in immediately using local Tanzanian phone format (0754222333)
+    const itIp = '10.10.0.73';
+    const itFp = 'it_officer_fp';
+    const itLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': itIp, 'X-Device-Fingerprint': itFp },
+      body: JSON.stringify({ identifier: '0754222333', password: 'ItOfficer2026!' }),
+    });
+    assert.equal(itLogin.status, 200);
+    const itLoginBody = await itLogin.json();
+
+    // IT Support (which lacks manage_staff_access!) creates a new Sales user -> 201 Created!
+    const itCreatesSales = await fetch(`${BASE_URL}/api/admin/staff/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${itLoginBody.token}`,
+        'X-Forwarded-For': itIp,
+        'X-Device-Fingerprint': itFp,
+      },
+      body: JSON.stringify({
+        fullName: 'Juma New Sales',
+        email: 'juma.sales@bingwamagariused.com',
+        phone: '+255 718 444 555',
+        roleId: 'role-sales',
+        officeId: 'office-1',
+        password: 'JumaTemp2026!',
+      }),
+    });
+    assert.equal(itCreatesSales.status, 201);
+
+    // New user created by IT Support can log in IMMEDIATELY with local 0718444555 phone!
+    const jumaLogin = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.74', 'X-Device-Fingerprint': 'juma_phone_fp' },
+      body: JSON.stringify({ identifier: '0718444555', password: 'JumaTemp2026!' }),
+    });
+    assert.equal(jumaLogin.status, 200);
+  });
+
+  it('persists TRA official invoices, enforces immutability on approved sales/logs/vehicles, isolates shared office Wi-Fi lockouts, and verifies backup decrypt round-trip', async () => {
+    const dirIp = '10.10.0.75';
+    const dirFp = 'dir_tra_fp';
+    const dirLogin = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+        body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+      })
+    ).json();
+
+    // 1. Archive official TRA Invoice
+    const invRes = await fetch(`${BASE_URL}/api/invoices`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dirLogin.token}`,
+        'X-Forwarded-For': dirIp,
+        'X-Device-Fingerprint': dirFp,
+      },
+      body: JSON.stringify({
+        invoiceNo: 'INV-2026-TRA-001',
+        invoiceDate: '10 DEC 2026',
+        clientName: 'Rashid Buyer',
+        clientPhone: '+255712999888',
+        carName: 'Toyota Land Cruiser Prado',
+        chassisNo: 'TRJ150-0091822',
+        amountTzs: 85000000,
+      }),
+    });
+    assert.equal(invRes.status, 201);
+    const invBody = await invRes.json();
+    assert.equal(invBody.invoice.sha256Hex.length, 64);
+
+    // 2. Non-Boss (Isihaka) attempts to tamper with approved sale price, delete vehicle, and erase activityLogs
+    const isiIp = '10.10.0.76';
+    const isiFp = 'isi_immut_fp';
+    const isiLogin = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+        body: JSON.stringify({ identifier: 'isihakaomarym@gmail.com', password: 'IsihakaUnlocked2026!' }),
+      })
+    ).json();
+    const isiState = await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${isiLogin.token}`, 'X-Forwarded-For': isiIp, 'X-Device-Fingerprint': isiFp },
+      })
+    ).json();
+    const tamperedSales = (isiState.state.data.sales || []).map((s) =>
+      s.id === 'sale-isi-own' ? { ...s, totalPriceTzs: 100, customerName: 'Forged Name' } : s
+    );
+    const tamperPut = await fetch(`${BASE_URL}/api/state`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${isiLogin.token}`,
+        'X-Forwarded-For': isiIp,
+        'X-Device-Fingerprint': isiFp,
+      },
+      body: JSON.stringify({
+        data: {
+          ...isiState.state.data,
+          sales: tamperedSales,
+          vehicles: [], // Attempt to wipe yard vehicles
+          activityLogs: [], // Attempt to erase audit trail
+        },
+      }),
+    });
+    assert.equal(tamperPut.status, 200);
+
+    const verifyDirState = await (
+      await fetch(`${BASE_URL}/api/state`, {
+        headers: { Authorization: `Bearer ${dirLogin.token}`, 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+      })
+    ).json();
+    const checkedSale = verifyDirState.state.data.sales.find((s) => s.id === 'sale-isi-own');
+    assert.equal(checkedSale.totalPriceTzs, 25000000);
+    assert.equal(checkedSale.customerName, 'Own Sale Client');
+    assert.ok(verifyDirState.state.data.vehicles.length >= 1);
+    assert.ok(verifyDirState.state.data.activityLogs.length >= 1);
+
+    // 3. Shared Office Wi-Fi Isolation: User A fails 4 times on shared IP 10.10.0.88 -> User B on same IP still logs in!
+    const sharedOfficeIp = '10.10.0.88';
+    for (let i = 0; i < 4; i += 1) {
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': sharedOfficeIp, 'X-Device-Fingerprint': 'office_pc_juma' },
+        body: JSON.stringify({ identifier: '0718444555', password: `WrongPass${i}!` }),
+      });
+    }
+    const jumaLocked = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': sharedOfficeIp, 'X-Device-Fingerprint': 'office_pc_juma' },
+      body: JSON.stringify({ identifier: '0718444555', password: 'JumaTemp2026!' }),
+    });
+    assert.equal(jumaLocked.status, 429);
+
+    const colleagueOnSameWifi = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': sharedOfficeIp, 'X-Device-Fingerprint': 'office_pc_sales2' },
+      body: JSON.stringify({ identifier: 'sales2', password: 'PrivateSales2026!' }),
+    });
+    assert.equal(colleagueOnSameWifi.status, 200);
+
+    // 4. Full Encrypted Backup Decrypt & Restore Verification (state + documents + TRA invoices)
+    const bkpRes = await fetch(`${BASE_URL}/api/backup`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${dirLogin.token}`, 'X-Forwarded-For': dirIp, 'X-Device-Fingerprint': dirFp },
+    });
+    assert.equal(bkpRes.status, 200);
+    const bkpMeta = await bkpRes.json();
+    assert.ok(bkpMeta.documentCount >= 1);
+    assert.ok(bkpMeta.invoiceCount >= 1);
+
+    const encEnvelope = JSON.parse(fs.readFileSync(path.join(backupDir, bkpMeta.backupFile), 'utf8'));
+    const decrypted = decryptBackupPayload(encEnvelope, TEST_BACKUP_KEY);
+    assert.equal(decrypted.backupSchemaVersion, 2);
+    assert.ok(decrypted.documents['doc_police_evidence_001']);
+    assert.ok(decrypted.invoices.some((inv) => inv.invoiceNo === 'INV-2026-TRA-001'));
   });
 });

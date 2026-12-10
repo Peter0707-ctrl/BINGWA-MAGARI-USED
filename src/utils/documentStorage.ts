@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { apiRequest, hasActiveServerSession } from './apiClient';
 import { createId } from './formatters';
 import { logWarn } from './logger';
 import { validateDocumentFile } from './validation';
@@ -52,7 +53,99 @@ export interface StorageTelemetry {
 // Fast session memory cache: docRef -> live blob: object URL (bounded to avoid memory bloat)
 const MAX_CACHED_OBJECT_URLS = 120;
 const resolvedUrlCache = new Map<string, string>();
+const pendingServerUploadIds = new Set<string>();
+const inFlightDocFetches = new Map<string, Promise<StoredDocumentRecord | null>>();
 let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+async function uploadDocumentRecordToServer(record: StoredDocumentRecord): Promise<boolean> {
+  if (!hasActiveServerSession()) return false;
+  const payload = {
+    id: record.id,
+    fileName: record.fileName,
+    mimeType: record.mimeType,
+    encoding: record.encoding,
+    dataBase64: arrayBufferToBase64(record.data),
+    originalSizeBytes: record.originalSizeBytes,
+    storedSizeBytes: record.storedSizeBytes,
+    savedAt: record.savedAt,
+  };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const res = await apiRequest<{ ok?: boolean }>('', '/api/documents', {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 25_000,
+    });
+    if (res.ok) {
+      pendingServerUploadIds.delete(record.id);
+      return true;
+    }
+    if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      return false;
+    }
+    if (attempt === 0) {
+      await new Promise((r) => window.setTimeout(r, 1500));
+    }
+  }
+  pendingServerUploadIds.add(record.id);
+  return false;
+}
+
+export async function flushPendingDocumentUploads(): Promise<number> {
+  if (!hasActiveServerSession() || pendingServerUploadIds.size === 0) return 0;
+  let uploaded = 0;
+  for (const id of [...pendingServerUploadIds]) {
+    const rec = await getRecordFromVault(id);
+    if (!rec) {
+      pendingServerUploadIds.delete(id);
+      continue;
+    }
+    const ok = await uploadDocumentRecordToServer(rec);
+    if (ok) uploaded += 1;
+  }
+  return uploaded;
+}
+
+export function getPendingDocumentUploadCount(): number {
+  return pendingServerUploadIds.size;
+}
+
+async function fetchDocumentFromServer(id: string): Promise<StoredDocumentRecord | null> {
+  if (!hasActiveServerSession()) return null;
+  const existingPromise = inFlightDocFetches.get(id);
+  if (existingPromise) return existingPromise;
+
+  const task = (async (): Promise<StoredDocumentRecord | null> => {
+    try {
+      const res = await apiRequest<{ ok?: boolean; document?: ExportedVaultDocument }>(
+        '',
+        `/api/documents/${encodeURIComponent(id)}`,
+        { method: 'GET', timeoutMs: 20_000 }
+      );
+      const doc = res.data?.document;
+      if (!res.ok || !doc || typeof doc.dataBase64 !== 'string') return null;
+      const record: StoredDocumentRecord = {
+        id: doc.id,
+        fileName: doc.fileName || 'document',
+        mimeType: doc.mimeType || 'application/octet-stream',
+        encoding: doc.encoding === 'gzip' ? 'gzip' : 'raw',
+        data: base64ToArrayBuffer(doc.dataBase64),
+        originalSizeBytes: Number(doc.originalSizeBytes) || 0,
+        storedSizeBytes: Number(doc.storedSizeBytes) || 0,
+        savedAt: doc.savedAt || new Date().toISOString(),
+      };
+      await putRecordInVault(record).catch(() => false);
+      return record;
+    } catch (err) {
+      logWarn('DocumentVault', `Failed to fetch document ${id} from server`, err);
+      return null;
+    } finally {
+      inFlightDocFetches.delete(id);
+    }
+  })();
+
+  inFlightDocFetches.set(id, task);
+  return task;
+}
 
 function cacheResolvedUrl(ref: string, url: string) {
   if (resolvedUrlCache.has(ref)) {
@@ -422,19 +515,20 @@ export async function compressAndStoreDocument(
   };
 
   const savedToIdb = await putRecordInVault(record);
+  const uploadedToServer = await uploadDocumentRecordToServer(record);
   let ref: string;
 
-  if (savedToIdb) {
+  if (savedToIdb || uploadedToServer) {
     ref = makeVaultRef(docId, finalMime);
     // Warm the in-memory object URL cache immediately for instant preview!
     const liveUrl = URL.createObjectURL(new Blob([rawBuffer], { type: finalMime }));
     cacheResolvedUrl(ref, liveUrl);
   } else {
-    // Graceful fallback if IndexedDB is blocked in strict private mode
+    // Graceful fallback if IndexedDB is blocked in strict private mode & offline
     ref = await blobToDataUrl(workingBlob);
   }
 
-  const compressionLabel = 'Ready';
+  const compressionLabel = uploadedToServer ? 'Archived' : 'Ready';
 
   return {
     ref,
@@ -444,7 +538,7 @@ export async function compressAndStoreDocument(
     storedBytes,
     savedPercent,
     compressionLabel,
-    storedInVault: savedToIdb,
+    storedInVault: savedToIdb || uploadedToServer,
   };
 }
 
@@ -461,7 +555,10 @@ export async function resolveDocumentBlob(ref?: string | null): Promise<Blob | n
 
   const id = parseDocIdFromRef(ref);
   if (!id) return null;
-  const rec = await getRecordFromVault(id);
+  let rec = await getRecordFromVault(id);
+  if (!rec) {
+    rec = await fetchDocumentFromServer(id);
+  }
   if (!rec) return null;
 
   const bytes = rec.encoding === 'gzip' ? await gunzipBuffer(rec.data) : rec.data;
@@ -735,7 +832,7 @@ export async function pruneOrphanVaultDocuments(referencedIds: Set<string>): Pro
   return removed;
 }
 
-export async function getStorageTelemetry(storageKey = 'bingwa_auto_hub_v1'): Promise<StorageTelemetry> {
+export async function getStorageTelemetry(storageKey = 'bingwa_prod_hub_v2'): Promise<StorageTelemetry> {
   let localStorageBytes = 0;
   try {
     const raw = localStorage.getItem(storageKey) || '';

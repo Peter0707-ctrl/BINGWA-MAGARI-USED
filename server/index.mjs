@@ -7,6 +7,7 @@ import { createStorageEngine } from './db.mjs';
 import {
   createEncryptedServerBackup,
   getOffsiteConfig,
+  mirrorDocumentToS3IfConfigured,
   sendSecurityAlertWebhook,
 } from './backup.mjs';
 import {
@@ -44,8 +45,9 @@ const TURNSTILE_SITE_KEY = (
 ).trim();
 const MAX_BODY_BYTES = Number(process.env.BINGWA_MAX_BODY_BYTES || 60 * 1024 * 1024);
 const MAX_AUTH_BODY_BYTES = 8 * 1024; // Strict 8 KB cap on auth payloads
+const MAX_DOC_BODY_BYTES = 18 * 1024 * 1024; // 18 MB cap for single legal document upload
 const AUTO_BACKUP_HOURS = Number(
-  process.env.BINGWA_AUTO_BACKUP_HOURS !== undefined ? process.env.BINGWA_AUTO_BACKUP_HOURS : 24
+  process.env.BINGWA_AUTO_BACKUP_HOURS !== undefined ? process.env.BINGWA_AUTO_BACKUP_HOURS : 6
 );
 
 const SESSION_COOKIE_NAME = 'bingwa_session';
@@ -54,7 +56,8 @@ const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8-hour shift token
 const SESSION_IDLE_TIMEOUT_MS = Number(process.env.BINGWA_SESSION_IDLE_MS || 15 * 60 * 1000); // 15-minute inactivity timeout
 const CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5-minute 2FA challenge token
 const SETUP_2FA_TTL_MS = 10 * 60 * 1000; // 10-minute 2FA enrollment token
-const LOGIN_MAX_FAILURES = 4; // Strict 4-attempt limit before lockout
+const LOGIN_MAX_FAILURES = 4; // Strict 4-attempt limit per account & device
+const LOGIN_IP_MAX_FAILURES = 16; // Higher IP threshold so 1 typo on shared office Wi-Fi never locks out other staff
 const LOGIN_LOCKOUT_MS = 30 * 60 * 1000; // 30-minute lockout
 const SCANNER_BAN_MS = 60 * 60 * 1000; // 60-minute IP ban for exploit scanners
 const API_RATE_WINDOW_MS = 60 * 1000; // 1 minute
@@ -364,6 +367,35 @@ function forceLockKeys(keys, durationMs = LOGIN_LOCKOUT_MS) {
   return Math.ceil(durationMs / 1000);
 }
 
+function normalizeTzPhone(raw) {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0') && digits.length === 10) return `255${digits.slice(1)}`;
+  if (digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) return `255${digits}`;
+  return digits;
+}
+
+function findStaffByLoginIdentifier(staffList, rawIdentifier) {
+  const norm = String(rawIdentifier || '').trim().toLowerCase();
+  if (!norm) return null;
+  const compactPhone = norm.replace(/\s+/g, '');
+  const normTzPhone = normalizeTzPhone(norm);
+  return (
+    staffList.find((s) => {
+      if (String(s.username || '').trim().toLowerCase() === norm) return true;
+      if (String(s.email || '').trim().toLowerCase() === norm) return true;
+      const emailLocal = String(s.email || '').trim().split('@')[0].toLowerCase();
+      if (emailLocal && emailLocal === norm) return true;
+      const staffPhoneCompact = String(s.phone || '').replace(/\s+/g, '').toLowerCase();
+      if (staffPhoneCompact && staffPhoneCompact === compactPhone) return true;
+      if (normTzPhone && normTzPhone.length >= 9 && normalizeTzPhone(s.phone) === normTzPhone) {
+        return true;
+      }
+      return false;
+    }) || null
+  );
+}
+
 function recordLoginFailures(keys, ownerIdentifier = '') {
   const now = Date.now();
   let lockedNow = false;
@@ -372,11 +404,12 @@ function recordLoginFailures(keys, ownerIdentifier = '') {
 
   for (const key of keys) {
     if (!key) continue;
+    const threshold = key.startsWith('ip:') ? LOGIN_IP_MAX_FAILURES : LOGIN_MAX_FAILURES;
     const current = lockoutStore.get(key) || { attempts: [], lockedUntil: 0 };
     const recent = current.attempts.filter((ts) => now - ts < LOGIN_LOCKOUT_MS);
     recent.push(now);
     const metaOwner = cleanOwner || current.ownerIdentifier || undefined;
-    if (recent.length >= LOGIN_MAX_FAILURES) {
+    if (recent.length >= threshold) {
       lockoutStore.set(key, {
         attempts: recent,
         lockedUntil: now + LOGIN_LOCKOUT_MS,
@@ -390,7 +423,9 @@ function recordLoginFailures(keys, ownerIdentifier = '') {
         lockedUntil: current.lockedUntil || 0,
         ownerIdentifier: metaOwner,
       });
-      minRemaining = Math.min(minRemaining, LOGIN_MAX_FAILURES - recent.length);
+      if (!key.startsWith('ip:')) {
+        minRemaining = Math.min(minRemaining, Math.max(0, threshold - recent.length));
+      }
     }
   }
   storage.persistLockoutsAsync();
@@ -612,15 +647,6 @@ function verifySignedPayload(token) {
   }
 }
 
-const sessionLastActivity = new Map();
-
-function pruneSessionActivity() {
-  const cutoff = Date.now() - Math.max(SESSION_IDLE_TIMEOUT_MS, 60_000);
-  for (const [jti, ts] of sessionLastActivity.entries()) {
-    if (ts < cutoff) sessionLastActivity.delete(jti);
-  }
-}
-
 function signSessionToken(user, deviceFingerprint = null) {
   const now = Date.now();
   const jti = crypto.randomBytes(16).toString('hex');
@@ -633,8 +659,7 @@ function signSessionToken(user, deviceFingerprint = null) {
     iat: now,
     exp: now + SESSION_TTL_MS,
   };
-  sessionLastActivity.set(jti, now);
-  if (sessionLastActivity.size > 500) pruneSessionActivity();
+  storage.touchActiveSession(jti, user.id, now, payload.exp);
   return { token: signSignedPayload(payload), expiresAt: new Date(payload.exp).toISOString() };
 }
 
@@ -719,7 +744,9 @@ function buildAccessContext(db, user) {
       canApproveExpenses: true,
       canManageLipa: true,
       canManageSales: true,
+      canManageVehicles: true,
       canManageStaff: true,
+      canProvisionStaff: true,
       canManageOfficeSettings: true,
       canSeeAllSales: true,
       canSeeExpenses: true,
@@ -734,7 +761,10 @@ function buildAccessContext(db, user) {
   const canApproveExpenses = isBoss || canApproveSales || canViewCostProfit;
   const canManageLipa = isBoss || userHasPermission(db, user, 'manage_lipa_polepole');
   const canManageSales = isBoss || userHasPermission(db, user, 'manage_sales');
+  const canManageVehicles = isBoss || userHasPermission(db, user, 'manage_vehicles');
   const canManageStaff = isBoss || userHasPermission(db, user, 'manage_staff_access');
+  const canProvisionStaff =
+    isBoss || canManageStaff || user.roleId === 'role-it' || userHasPermission(db, user, 'manage_it_assets');
   const canManageOfficeSettings = isBoss || userHasPermission(db, user, 'manage_office_settings');
   const canSeeAllSales = isFullAccess || canManageLipa || canApproveSales;
   const canSeeExpenses = isFullAccess || userHasPermission(db, user, 'manage_expenses');
@@ -751,7 +781,9 @@ function buildAccessContext(db, user) {
     canApproveExpenses,
     canManageLipa,
     canManageSales,
+    canManageVehicles,
     canManageStaff,
+    canProvisionStaff,
     canManageOfficeSettings,
     canSeeAllSales,
     canSeeExpenses,
@@ -964,24 +996,52 @@ function sanitizeStateForClient(db, ctx) {
   };
 
   if ('data' in db && db.data && typeof db.data === 'object') {
-    return { ...db, data: sanitizeInner(db.data) };
+    const cleanEnvelope = { ...db, data: sanitizeInner(db.data) };
+    // Never ship raw cross-user vaultDocuments inside GET /api/state; documents load on-demand via GET /api/documents/:id
+    delete cleanEnvelope.vaultDocuments;
+    return cleanEnvelope;
   }
   return sanitizeInner(db);
 }
 
-// Preserve shielded fields, enforce financial state-machine locks, lock server attendance,
+function mergeAppendOnlyById(incomingArr, existingArr) {
+  const existing = Array.isArray(existingArr) ? existingArr : [];
+  const incoming = Array.isArray(incomingArr) ? incomingArr : [];
+  const existingIds = new Set(existing.map((item) => item?.id).filter(Boolean));
+  const newlyAdded = incoming.filter((item) => item && item.id && !existingIds.has(item.id));
+  return [...newlyAdded, ...existing];
+}
+
+function mergeSharedCollectionById(incomingArr, existingArr) {
+  const existing = Array.isArray(existingArr) ? existingArr : [];
+  const incoming = Array.isArray(incomingArr) ? incomingArr : [];
+  const incomingById = new Map(incoming.filter((i) => i && i.id).map((i) => [i.id, i]));
+  const merged = [];
+  const seen = new Set();
+  for (const item of incoming) {
+    if (!item || !item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  for (const prev of existing) {
+    if (!prev || !prev.id || seen.has(prev.id) || incomingById.has(prev.id)) continue;
+    seen.add(prev.id);
+    merged.push(prev);
+  }
+  return merged;
+}
+
+// Preserve shielded fields, enforce legal/financial immutability (Police & TRA evidence protection),
 // prevent privilege escalation, AND safely merge row-isolated collections on PUT /api/state
 function preserveShieldedFields(incomingInner, existingInner, ctx) {
   if (!existingInner || !ctx) return incomingInner;
   let next = { ...incomingInner };
+  const isBoss = ctx.roleId === 'role-boss';
 
   // 1. Merge row-level isolated collections so filtered roles NEVER delete or overwrite hidden rows
   if (!ctx.isFullAccess) {
     next.dealFiles = mergeVisibleWithHidden(next.dealFiles, existingInner.dealFiles, (d) =>
       canSeeDeal(d, ctx)
-    );
-    next.activityLogs = mergeVisibleWithHidden(next.activityLogs, existingInner.activityLogs, (l) =>
-      canSeeActivityLog(l, ctx)
     );
   }
   if (!ctx.canSeeAllSales) {
@@ -992,6 +1052,27 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
       canSeeLead(l, ctx)
     );
   }
+
+  // 1b. Strictly append-only activityLogs: no user can delete historical audit trail entries
+  next.activityLogs = mergeAppendOnlyById(next.activityLogs, existingInner.activityLogs);
+
+  // 1c. Merge shared operational collections by ID for non-Boss callers so concurrent edits never wipe rows
+  if (!isBoss) {
+    for (const key of [
+      'itTickets',
+      'itAssets',
+      'appointments',
+      'officeTasks',
+      'visitors',
+      'garageJobs',
+      'afterSalesLogs',
+    ]) {
+      if (Array.isArray(existingInner[key])) {
+        next[key] = mergeSharedCollectionById(next[key], existingInner[key]);
+      }
+    }
+  }
+
   if (!ctx.canSeeExpenses && Array.isArray(existingInner.expenses)) {
     next.expenses = existingInner.expenses;
   }
@@ -1003,12 +1084,11 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
   }
 
   // 2. Tamper-proof Attendance Lock: non-admins cannot forge or backdate attendance via PUT /api/state
-  // (All real check-ins & check-outs MUST go through server-verified /api/attendance/check-in & /check-out)
   if (!ctx.isFullAccess && !ctx.canManageStaff && Array.isArray(existingInner.attendance)) {
     next.attendance = existingInner.attendance;
   }
 
-  // 3. Financial State-Machine Integrity Locks (prevents self-approval & payment tampering via DevTools)
+  // 3. Financial & Legal Evidence Immutability Locks (TRA & Police Audit Integrity)
   const existingSaleById = new Map(
     (Array.isArray(existingInner.sales) ? existingInner.sales : []).map((s) => [s.id, s])
   );
@@ -1020,7 +1100,15 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
   );
 
   if (Array.isArray(next.sales)) {
-    next.sales = next.sales.map((sale) => {
+    // Non-Boss callers can never delete previously recorded sales
+    const incomingSaleIds = new Set(next.sales.map((s) => s?.id).filter(Boolean));
+    const missingApprovedSales = !isBoss
+      ? (Array.isArray(existingInner.sales) ? existingInner.sales : []).filter(
+          (prev) => prev && prev.id && !incomingSaleIds.has(prev.id) && prev.approvalStatus === 'Approved'
+        )
+      : [];
+
+    next.sales = [...next.sales, ...missingApprovedSales].map((sale) => {
       const prev = existingSaleById.get(sale.id);
       const guarded = { ...sale };
 
@@ -1037,8 +1125,38 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
         }
       }
 
-      // 3b. Append-only Lipa Polepole payment ledger protection for non-Boss callers
-      if (prev && Array.isArray(prev.payments) && ctx.roleId !== 'role-boss') {
+      // 3b. Immutable Approved Sale Legal Fields (for non-Boss callers)
+      if (prev && prev.approvalStatus === 'Approved' && !isBoss) {
+        guarded.totalPriceTzs = prev.totalPriceTzs;
+        guarded.depositTzs = prev.depositTzs;
+        guarded.customerName = prev.customerName;
+        guarded.customerNida = prev.customerNida;
+        guarded.regNumber = prev.regNumber;
+        guarded.vehicleId = prev.vehicleId;
+        guarded.vehicleLabel = prev.vehicleLabel;
+        guarded.createdAtDate = prev.createdAtDate;
+        guarded.salesStaffId = prev.salesStaffId;
+      }
+
+      // 3c. Protect uploaded legal documents/receipts from deletion on existing sales
+      if (prev && !isBoss) {
+        for (const docField of [
+          'receiptFileDataUrl',
+          'receiptFileName',
+          'nidaFileDataUrl',
+          'nidaFileName',
+          'contractFileDataUrl',
+          'regCardFileDataUrl',
+          'regCardFileName',
+        ]) {
+          if (prev[docField] && !guarded[docField]) {
+            guarded[docField] = prev[docField];
+          }
+        }
+      }
+
+      // 3d. Append-only Lipa Polepole payment ledger protection for non-Boss callers
+      if (prev && Array.isArray(prev.payments) && !isBoss) {
         const canAddPayments = ctx.canManageLipa || ctx.canApproveSales || ctx.canManageSales;
         if (!canAddPayments) {
           guarded.payments = prev.payments;
@@ -1046,13 +1164,12 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
         } else {
           const incomingPayments = Array.isArray(guarded.payments) ? guarded.payments : [];
           const existingPayIds = new Set(prev.payments.map((p) => p.id));
-          // Keep every previously recorded payment untouched; only allow appending genuine new payments
           const newlyAdded = incomingPayments.filter((p) => p && p.id && !existingPayIds.has(p.id));
           guarded.payments = [...prev.payments, ...newlyAdded];
         }
       }
 
-      // 3c. Secret boss profit shielding
+      // 3e. Secret boss profit shielding
       if (!ctx.canViewCostProfit && prev) {
         guarded.bossProfitTzs = prev.bossProfitTzs;
         guarded.bossProfitNote = prev.bossProfitNote;
@@ -1067,7 +1184,6 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
     next.dealFiles = next.dealFiles.map((deal) => {
       const prev = existingDealById.get(deal.id);
       const guarded = { ...deal };
-      // Non-approvers cannot mark a deal Completed or forge Boss approval metadata
       if (!ctx.canApproveSales) {
         if (prev) {
           if (guarded.stage === 'Completed' && prev.stage !== 'Completed') {
@@ -1081,6 +1197,28 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
           delete guarded.bossApprovedByStaffId;
         }
       }
+      // Protect uploaded Police/Buy-In verification & KYC legal files from accidental erasure
+      if (prev && !isBoss) {
+        for (const docField of [
+          'receiptFileDataUrl',
+          'receiptFileName',
+          'nidaFileDataUrl',
+          'nidaFileName',
+          'contractFileDataUrl',
+          'contractFileName',
+          'regCardFileDataUrl',
+          'regCardFileName',
+          'buyInPoliceFileDataUrl',
+          'buyInPoliceFileName',
+        ]) {
+          if (prev[docField] && !guarded[docField]) {
+            guarded[docField] = prev[docField];
+          }
+        }
+        if (prev.buyInVerification && !guarded.buyInVerification) {
+          guarded.buyInVerification = prev.buyInVerification;
+        }
+      }
       if (!ctx.canViewCostProfit && prev) {
         guarded.bossProfitTzs = prev.bossProfitTzs;
         guarded.bossProfitNote = prev.bossProfitNote;
@@ -1089,28 +1227,54 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
     });
   }
 
-  if (!ctx.canApproveExpenses && Array.isArray(next.expenses)) {
+  if (Array.isArray(next.expenses)) {
     next.expenses = next.expenses.map((exp) => {
       const prev = existingExpenseById.get(exp.id);
-      if (prev) {
-        return { ...exp, status: prev.status };
+      if (prev && !isBoss && (prev.status === 'Approved' || prev.status === 'Paid')) {
+        // Lock approved/paid expenses against post-approval amount/description tampering
+        return {
+          ...exp,
+          amountTzs: prev.amountTzs,
+          description: prev.description,
+          category: prev.category,
+          status: ctx.canApproveExpenses ? exp.status : prev.status,
+        };
       }
-      if (exp.status === 'Approved') {
-        return { ...exp, status: 'Pending' };
+      if (!ctx.canApproveExpenses) {
+        if (prev) {
+          return { ...exp, status: prev.status };
+        }
+        if (exp.status === 'Approved' || exp.status === 'Paid') {
+          return { ...exp, status: 'Pending' };
+        }
       }
       return exp;
     });
   }
 
-  // 4. Preserve secret vehicle buying costs for roles without view_cost_profit
-  if (!ctx.canViewCostProfit && Array.isArray(next.vehicles)) {
-    const existingVehById = new Map(
-      (Array.isArray(existingInner.vehicles) ? existingInner.vehicles : []).map((v) => [v.id, v])
-    );
-    next.vehicles = next.vehicles.map((v) => {
-      const prev = existingVehById.get(v.id);
-      return prev ? { ...v, buyingPriceTzs: prev.buyingPriceTzs } : v;
-    });
+  // 4. Vehicle Inventory Protection: roles without manage_vehicles cannot delete vehicles or tamper with prices/VIN
+  if (Array.isArray(existingInner.vehicles) && Array.isArray(next.vehicles)) {
+    const existingVehById = new Map(existingInner.vehicles.map((v) => [v.id, v]));
+    if (!ctx.canManageVehicles) {
+      // Preserve every existing vehicle; allow non-managers (e.g. Sales) only safe status/keyHolder updates
+      const incomingById = new Map(next.vehicles.filter((v) => v && v.id).map((v) => [v.id, v]));
+      next.vehicles = existingInner.vehicles.map((prev) => {
+        const inc = incomingById.get(prev.id);
+        if (!inc) return prev;
+        return {
+          ...prev,
+          status: inc.status || prev.status,
+          keyHolderName: inc.keyHolderName ?? prev.keyHolderName,
+          keyHolderStaffId: inc.keyHolderStaffId ?? prev.keyHolderStaffId,
+          keyUpdatedAt: inc.keyUpdatedAt ?? prev.keyUpdatedAt,
+        };
+      });
+    } else if (!ctx.canViewCostProfit) {
+      next.vehicles = next.vehicles.map((v) => {
+        const prev = existingVehById.get(v.id);
+        return prev ? { ...v, buyingPriceTzs: prev.buyingPriceTzs } : v;
+      });
+    }
   }
 
   // 5. Prevent privilege escalation: non-admins cannot modify roles or office GPS settings
@@ -1119,22 +1283,43 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
     if (Array.isArray(existingInner.offices)) next.offices = existingInner.offices;
   }
 
-  // 6. Prevent staff tampering: non-admins cannot add/remove staff or escalate role/status/passwords via PUT /api/state
-  // (Self-service password changes go exclusively through POST /api/auth/change-password with current-password verification.)
+  // 6. Staff Protection: non-admins cannot tamper with staff; IT Support (canProvisionStaff) can add non-Boss accounts
   if (!ctx.canManageStaff && Array.isArray(existingInner.staff)) {
-    next.staff = existingInner.staff;
+    if (ctx.canProvisionStaff && Array.isArray(next.staff)) {
+      const existingIds = new Set(existingInner.staff.map((s) => s.id));
+      const safeNewAccounts = next.staff.filter(
+        (s) => s && s.id && !existingIds.has(s.id) && s.roleId !== 'role-boss' && !s.isPrimaryDirector
+      );
+      next.staff = [...safeNewAccounts, ...existingInner.staff];
+    } else {
+      next.staff = existingInner.staff;
+    }
   }
 
   return next;
 }
 
-async function writeDb(payload, accessCtx = null) {
+async function writeDbUnlocked(payload, accessCtx = null) {
   const existing = readDb();
   const prevRev = typeof existing?.revision === 'number' ? existing.revision : 0;
   const existingInner = getDbData(existing);
   const existingStaff = getStaffList(existing);
   const isEnvelope = payload && typeof payload === 'object' && 'data' in payload && payload.data;
   const rawInner = isEnvelope ? payload.data : payload;
+
+  // Transparently archive any legacy inline vaultDocuments into immutable bingwa_documents table
+  if (isEnvelope && payload.vaultDocuments && typeof payload.vaultDocuments === 'object') {
+    for (const doc of Object.values(payload.vaultDocuments)) {
+      if (doc && typeof doc.id === 'string' && typeof doc.dataBase64 === 'string') {
+        const savedDoc = await storage.saveDocument({
+          ...doc,
+          uploadedByStaffId: accessCtx?.userId || 'legacy-sync',
+        });
+        void mirrorDocumentToS3IfConfigured(savedDoc, logServer);
+      }
+    }
+  }
+
   const shieldedInner = accessCtx
     ? preserveShieldedFields(rawInner, existingInner, accessCtx)
     : rawInner;
@@ -1145,31 +1330,42 @@ async function writeDb(payload, accessCtx = null) {
     staff: sanitizeStaffForStorage(shieldedInner.staff, existingStaff),
   };
 
-  const secured = isEnvelope
-    ? {
-        ...payload,
-        revision: prevRev + 1,
-        savedAt: new Date().toISOString(),
-        data: nextInner,
-      }
-    : {
-        ...nextInner,
-        revision: prevRev + 1,
-        savedAt: new Date().toISOString(),
-      };
+  let secured;
+  if (isEnvelope) {
+    const cleanPayload = { ...payload };
+    delete cleanPayload.vaultDocuments;
+    secured = {
+      ...cleanPayload,
+      revision: prevRev + 1,
+      savedAt: new Date().toISOString(),
+      data: nextInner,
+    };
+  } else {
+    secured = {
+      ...nextInner,
+      revision: prevRev + 1,
+      savedAt: new Date().toISOString(),
+    };
+  }
 
   return storage.saveState(secured);
 }
 
+async function writeDb(payload, accessCtx = null) {
+  return storage.withWriteLock(() => writeDbUnlocked(payload, accessCtx));
+}
+
 async function mutateDbInner(mutator) {
-  const db = readDb();
-  if (!db) return null;
-  const isEnvelope = 'data' in db && db.data && typeof db.data === 'object';
-  const inner = isEnvelope ? db.data : db;
-  const nextInner = mutator({ ...inner });
-  if (!nextInner) return null;
-  const nextPayload = isEnvelope ? { ...db, data: nextInner } : nextInner;
-  return writeDb(nextPayload, null);
+  return storage.withWriteLock(async () => {
+    const db = readDb();
+    if (!db) return null;
+    const isEnvelope = 'data' in db && db.data && typeof db.data === 'object';
+    const inner = isEnvelope ? db.data : db;
+    const nextInner = mutator({ ...inner });
+    if (!nextInner) return null;
+    const nextPayload = isEnvelope ? { ...db, data: nextInner } : nextInner;
+    return writeDbUnlocked(nextPayload, null);
+  });
 }
 
 async function mutateUserRecord(userId, updater) {
@@ -1218,12 +1414,11 @@ function authenticateRequest(req) {
     return { ok: false, status: 401, error: 'Invalid or expired session token. Please sign in again.' };
   }
 
-  // Server-side 15-minute inactivity timeout enforcement
+  // Server-side 15-minute inactivity timeout enforcement (persisted across deploys in PostgreSQL)
   if (session.jti) {
     const now = Date.now();
-    const lastSeen = sessionLastActivity.get(session.jti);
+    const lastSeen = storage.getSessionLastActive(session.jti);
     if (typeof lastSeen === 'number' && now - lastSeen >= SESSION_IDLE_TIMEOUT_MS) {
-      sessionLastActivity.delete(session.jti);
       storage.revokeSessionJti(session.jti, session.exp);
       appendSecurityAudit('SESSION_IDLE_EXPIRED', {
         userId: session.sub,
@@ -1235,7 +1430,7 @@ function authenticateRequest(req) {
         error: 'Session expired after 15 minutes of inactivity. Please sign in again.',
       };
     }
-    sessionLastActivity.set(session.jti, now);
+    storage.touchActiveSession(session.jti, session.sub, now, session.exp);
   }
 
   // Mobile-safe device fingerprint binding: blocks stolen session tokens replayed from another device or stripped of fingerprint header
@@ -1359,22 +1554,33 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
 async function runBackupJob(triggeredBy = 'scheduled') {
   const db = readDb();
   if (!db) return null;
+  const documents = await storage.exportAllDocuments();
+  const invoices = await storage.listInvoices(500);
   const result = await createEncryptedServerBackup({
     db,
+    documents,
+    invoices,
     backupDir: BACKUP_DIR,
     encryptionKey: BACKUP_ENCRYPTION_KEY,
     keepCount: 30,
     logServer,
   });
-  lastBackupMeta = { ...result, triggeredBy };
+  lastBackupMeta = {
+    ...result,
+    documentCount: Object.keys(documents).length,
+    invoiceCount: invoices.length,
+    triggeredBy,
+  };
   appendSecurityAudit(result.offsiteError ? 'OFFSITE_BACKUP_FAILED' : 'SERVER_BACKUP_CREATED', {
     triggeredBy,
     backupFile: result.backupFile,
     encrypted: result.encrypted,
     offsiteUploaded: result.offsiteUploaded,
+    documentCount: Object.keys(documents).length,
+    invoiceCount: invoices.length,
     offsiteError: result.offsiteError || undefined,
   });
-  return result;
+  return lastBackupMeta;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1471,19 +1677,12 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Real DB-aware Healthcheck (executes SELECT 1 on PostgreSQL or verifies disk storage)
+    // Minimal DB-aware Healthcheck (avoids exposing internal DB stack/revisions to unauthenticated scanners)
     if (pathname === '/api/health' && req.method === 'GET') {
-      const db = readDb();
       const health = await storage.ping();
       sendJson(req, res, health.ok ? 200 : 503, {
         ok: health.ok,
-        service: 'Bingwa Magari Used Operations Server',
-        storageEngine: storage.engineName,
         dbHealthy: health.ok,
-        dbLatencyMs: health.latencyMs ?? null,
-        initialized: getStaffList(db).length > 0,
-        authProtected: true,
-        revision: typeof db?.revision === 'number' ? db.revision : 0,
         timestamp: new Date().toISOString(),
       });
       return;
@@ -1530,15 +1729,8 @@ const server = http.createServer(async (req, res) => {
         }
         const db = readDb();
         const staffList = getStaffList(db);
-        const compactPhone = norm.replace(/\s+/g, '');
-        const found = staffList.find(
-          (s) =>
-            s.status !== 'Revoked' &&
-            (String(s.username || '').toLowerCase() === norm ||
-              String(s.email || '').toLowerCase() === norm ||
-              String(s.email || '').split('@')[0].toLowerCase() === norm ||
-              String(s.phone || '').replace(/\s+/g, '') === compactPhone)
-        );
+        const matched = findStaffByLoginIdentifier(staffList, norm);
+        const found = matched && matched.status !== 'Revoked' ? matched : null;
         if (found) {
           const { dateIso, timeHm } = getTanzaniaServerDateTime();
           await mutateDbInner((inner) => {
@@ -1837,14 +2029,7 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        const compactPhone = norm.replace(/\s+/g, '');
-        const user = staffList.find(
-          (s) =>
-            String(s.username || '').toLowerCase() === norm ||
-            String(s.email || '').toLowerCase() === norm ||
-            String(s.email || '').split('@')[0].toLowerCase() === norm ||
-            String(s.phone || '').replace(/\s+/g, '') === compactPhone
-        );
+        const user = findStaffByLoginIdentifier(staffList, norm);
 
         if (!user || !verifyPassword(password, user.passwordHash)) {
           const fail = recordLoginFailures(lockKeys, norm);
@@ -2393,7 +2578,6 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
       const auth = authenticateRequest(req);
       if (auth.ok && auth.session?.jti) {
-        sessionLastActivity.delete(auth.session.jti);
         storage.revokeSessionJti(auth.session.jti, auth.session.exp);
         appendSecurityAudit('LOGOUT', { userId: auth.user?.id, ip: clientIp });
       }
@@ -2404,6 +2588,292 @@ const server = http.createServer(async (req, res) => {
         { ok: true },
         { 'Set-Cookie': buildClearSessionCookieHeader(req) }
       );
+      return;
+    }
+
+    // Immutable Legal Evidence Document Vault (Police Clearances, TRA Docs, NIDA, Receipts, Contracts)
+    if (pathname === '/api/documents' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok) {
+        sendJson(req, res, auth.status, { ok: false, error: auth.error });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_DOC_BODY_BYTES);
+        if (!body || typeof body.id !== 'string' || typeof body.dataBase64 !== 'string') {
+          sendJson(req, res, 400, { ok: false, error: 'Valid document id and dataBase64 are required.' });
+          return;
+        }
+        const savedDoc = await storage.saveDocument({
+          id: body.id,
+          fileName: body.fileName,
+          mimeType: body.mimeType,
+          encoding: body.encoding,
+          dataBase64: body.dataBase64,
+          originalSizeBytes: body.originalSizeBytes,
+          storedSizeBytes: body.storedSizeBytes,
+          uploadedByStaffId: auth.user?.id || 'api_token',
+          savedAt: body.savedAt,
+        });
+        void mirrorDocumentToS3IfConfigured(savedDoc, logServer);
+        appendSecurityAudit('DOCUMENT_ARCHIVED', {
+          docId: savedDoc.id,
+          fileName: savedDoc.fileName,
+          sha256Hex: savedDoc.sha256Hex,
+          userId: auth.user?.id || 'api_token',
+          ip: clientIp,
+        });
+        sendJson(req, res, 201, {
+          ok: true,
+          id: savedDoc.id,
+          sha256Hex: savedDoc.sha256Hex,
+          savedAt: savedDoc.savedAt,
+        });
+      } catch (err) {
+        sendJson(req, res, err?.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to store document.',
+        });
+      }
+      return;
+    }
+
+    if (pathname.startsWith('/api/documents/') && req.method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok) {
+        sendJson(req, res, auth.status, { ok: false, error: auth.error });
+        return;
+      }
+      const docId = decodeURIComponent(pathname.slice('/api/documents/'.length)).trim();
+      const doc = await storage.getDocument(docId);
+      if (!doc) {
+        sendJson(req, res, 404, { ok: false, error: 'Document not found in archive.' });
+        return;
+      }
+      // Access control: allow Boss, Full Access, Document/Lipa managers, Team Report Lead, uploader, OR if doc is referenced in caller's own visible state
+      const db = auth.db || readDb();
+      const ctx = buildAccessContext(db, auth.user);
+      const canSeeAllDocs =
+        !auth.user ||
+        ctx.isFullAccess ||
+        ctx.canSeeAllSales ||
+        ctx.canManageVehicles ||
+        userHasPermission(db, auth.user, 'manage_documents') ||
+        hasTeamReportLeadAccess(auth.user) ||
+        doc.uploadedByStaffId === auth.user.id;
+      if (!canSeeAllDocs) {
+        const sanitized = sanitizeStateForClient(db, ctx);
+        const visibleText = JSON.stringify(getDbData(sanitized) || {});
+        if (!visibleText.includes(doc.id)) {
+          sendJson(req, res, 403, { ok: false, error: 'You do not have access to this document.' });
+          return;
+        }
+      }
+      sendJson(
+        req,
+        res,
+        200,
+        { ok: true, document: doc },
+        { 'Cache-Control': 'private, max-age=3600' }
+      );
+      return;
+    }
+
+    // TRA Official Invoice Register (persists every issued PDF/printed invoice with SHA-256 integrity hash)
+    if (pathname === '/api/invoices' && req.method === 'GET') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok) {
+        sendJson(req, res, auth.status, { ok: false, error: auth.error });
+        return;
+      }
+      const invoices = await storage.listInvoices(200);
+      const db = auth.db || readDb();
+      const ctx = buildAccessContext(db, auth.user);
+      const visible =
+        !auth.user || ctx.isFullAccess || ctx.canSeeAllSales || hasTeamReportLeadAccess(auth.user)
+          ? invoices
+          : invoices.filter((inv) => inv.issuedByStaffId === auth.user.id);
+      sendJson(req, res, 200, { ok: true, invoices: visible });
+      return;
+    }
+
+    if (pathname === '/api/invoices' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, {
+          ok: false,
+          error: auth.error || 'Authentication required.',
+        });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, 64 * 1024);
+        if (!body || !String(body.invoiceNo || '').trim()) {
+          sendJson(req, res, 400, { ok: false, error: 'Invoice number is required.' });
+          return;
+        }
+        const savedInv = await storage.saveInvoice({
+          ...body,
+          issuedByStaffId: auth.user.id,
+          issuedByName: auth.user.fullName || auth.user.email,
+        });
+        appendSecurityAudit('INVOICE_ISSUED', {
+          invoiceNo: savedInv.invoiceNo,
+          amountTzs: savedInv.amountTzs,
+          sha256Hex: savedInv.sha256Hex,
+          userId: auth.user.id,
+          ip: clientIp,
+        });
+        sendJson(req, res, 201, { ok: true, invoice: savedInv });
+      } catch {
+        sendJson(req, res, 400, { ok: false, error: 'Invalid invoice archive payload.' });
+      }
+      return;
+    }
+
+    // Direct ACID Staff Account Creation (Boss + IT Support — commits straight to PostgreSQL before showing credentials!)
+    if (pathname === '/api/admin/staff/create' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, {
+          ok: false,
+          error: auth.error || 'Authentication required.',
+        });
+        return;
+      }
+      const db = auth.db || readDb();
+      const ctx = buildAccessContext(db, auth.user);
+      if (!ctx.canProvisionStaff) {
+        sendJson(req, res, 403, {
+          ok: false,
+          error: 'Only Director or IT Support can create new staff accounts.',
+        });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+        const fullName = String(body?.fullName || '').trim().slice(0, 120);
+        const email = String(body?.email || '').trim().toLowerCase().slice(0, 160);
+        const phone = String(body?.phone || '').trim().slice(0, 40);
+        const username = String(body?.username || email || phone).trim().toLowerCase().slice(0, 160);
+        const roleId = String(body?.roleId || 'role-sales').trim();
+        const rawPassword = String(body?.password || '').trim();
+        const deskLabel = String(body?.deskLabel || '').trim().slice(0, 80);
+
+        if (!fullName || (!email && !phone)) {
+          sendJson(req, res, 400, {
+            ok: false,
+            error: 'Full name and either email or phone number are required.',
+          });
+          return;
+        }
+        if (roleId === 'role-boss' && auth.user.roleId !== 'role-boss') {
+          sendJson(req, res, 403, {
+            ok: false,
+            error: 'Only Director can assign the Director / Boss role.',
+          });
+          return;
+        }
+        const pwError = validateStrongPassword(rawPassword);
+        if (pwError) {
+          sendJson(req, res, 400, { ok: false, error: pwError });
+          return;
+        }
+
+        let createdStaff = null;
+        let createdLog = null;
+        let duplicateMsg = null;
+
+        const saved = await mutateDbInner((inner) => {
+          const existingStaff = Array.isArray(inner.staff) ? inner.staff : [];
+          const dup =
+            (username && findStaffByLoginIdentifier(existingStaff, username)) ||
+            (email && findStaffByLoginIdentifier(existingStaff, email)) ||
+            (phone && findStaffByLoginIdentifier(existingStaff, phone));
+          if (dup) {
+            duplicateMsg = `Username, email, or phone is already assigned to ${dup.fullName}.`;
+            return null;
+          }
+
+          const roles = Array.isArray(inner.roles) ? inner.roles : [];
+          const offices = Array.isArray(inner.offices) ? inner.offices : [];
+          const officeId = String(body?.officeId || offices[0]?.id || '');
+          const role = roles.find((r) => r.id === roleId);
+          const salesCount = existingStaff.filter((s) => s.roleId === 'role-sales').length;
+          const inspCount = existingStaff.filter((s) => s.roleId === 'role-operations').length;
+          const autoDesk =
+            deskLabel ||
+            (roleId === 'role-sales'
+              ? `Sales Desk ${salesCount + 1}`
+              : roleId === 'role-operations'
+              ? `Inspector ${inspCount + 1}`
+              : undefined);
+
+          const nowMs = Date.now();
+          const { dateIso, timeHm } = getTanzaniaServerDateTime();
+          createdStaff = {
+            id: `staff_${nowMs}_${crypto.randomBytes(3).toString('hex')}`,
+            fullName,
+            username,
+            deskLabel: autoDesk,
+            roleId,
+            officeId,
+            phone,
+            email: email || username,
+            passwordHash: hashPassword(rawPassword),
+            passwordUpdatedAt: nowMs,
+            hasPassword: true,
+            mustChangePassword: true,
+            status: 'Active',
+            joinedDate: dateIso,
+          };
+          createdLog = {
+            id: `log_${nowMs}_${crypto.randomBytes(3).toString('hex')}`,
+            staffId: auth.user.id,
+            officeId,
+            date: dateIso,
+            time: timeHm,
+            category: 'Access',
+            action: `Added staff member ${fullName}`,
+            details: `Role: ${autoDesk || role?.name || 'Staff'} • Login: ${username}`,
+          };
+
+          return {
+            ...inner,
+            staff: [createdStaff, ...existingStaff],
+            activityLogs: [createdLog, ...(Array.isArray(inner.activityLogs) ? inner.activityLogs : [])],
+          };
+        });
+
+        if (duplicateMsg) {
+          sendJson(req, res, 409, { ok: false, error: duplicateMsg });
+          return;
+        }
+        if (!saved || !createdStaff) {
+          sendJson(req, res, 500, { ok: false, error: 'Could not save new staff account.' });
+          return;
+        }
+
+        const safeStaff = { ...createdStaff };
+        delete safeStaff.passwordHash;
+        appendSecurityAudit('STAFF_ACCOUNT_CREATED', {
+          adminUserId: auth.user.id,
+          newStaffId: createdStaff.id,
+          roleId,
+          ip: clientIp,
+        });
+        sendJson(req, res, 201, {
+          ok: true,
+          staff: safeStaff,
+          activityLog: createdLog,
+          revision: saved.revision,
+        });
+      } catch (err) {
+        sendJson(req, res, err?.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400, {
+          ok: false,
+          error: 'Invalid staff creation request.',
+        });
+      }
       return;
     }
 
@@ -2882,11 +3352,48 @@ process.on('unhandledRejection', (reason) => {
   logServer('ERROR', 'Process', 'Unhandled promise rejection', reason);
 });
 
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logServer('INFO', 'Shutdown', `Received ${signal} — draining active HTTP & PostgreSQL connections cleanly`);
+  server.close(async () => {
+    try {
+      await storage.close();
+      logServer('INFO', 'Shutdown', 'Graceful shutdown complete');
+    } finally {
+      process.exit(0);
+    }
+  });
+  // Hard safety timeout so Railway never waits indefinitely
+  setTimeout(() => {
+    logServer('WARN', 'Shutdown', 'Forced exit after 10s drain timeout');
+    process.exit(0);
+  }, 10_000).unref();
+}
+
+process.on('SIGTERM', () => {
+  void gracefulShutdown('SIGTERM');
+});
+process.on('SIGINT', () => {
+  void gracefulShutdown('SIGINT');
+});
+
 async function startServer() {
   await storage.init();
 
   if (Number.isFinite(AUTO_BACKUP_HOURS) && AUTO_BACKUP_HOURS > 0) {
     const intervalMs = Math.max(1, AUTO_BACKUP_HOURS) * 60 * 60 * 1000;
+    // Catch-up backup 45s after startup (in production with offsite R2 or initialized DB)
+    // so frequent deploys never starve automatic encrypted R2 backups!
+    if (getOffsiteConfig().configured) {
+      const startupBackupTimer = setTimeout(() => {
+        void runBackupJob('startup-catchup').catch((err) => {
+          logServer('ERROR', 'Backup', 'Startup catch-up encrypted backup failed', err);
+        });
+      }, 45_000);
+      startupBackupTimer.unref();
+    }
     const backupTimer = setInterval(() => {
       void runBackupJob('scheduled').catch((err) => {
         logServer('ERROR', 'Backup', 'Scheduled encrypted backup failed', err);
@@ -2901,7 +3408,7 @@ async function startServer() {
       'Server',
       `Bingwa Magari Used server running at http://${HOST}:${PORT} (storage: ${storage.engineName}, dist: ${
         fs.existsSync(DIST_DIR) ? 'ready' : 'not built'
-      }, encrypted-backup: on, offsite-s3: ${getOffsiteConfig().configured ? 'on' : 'standby'})`
+      }, encrypted-backup: on (${AUTO_BACKUP_HOURS}h), offsite-s3: ${getOffsiteConfig().configured ? 'on' : 'standby'})`
     );
   });
 }

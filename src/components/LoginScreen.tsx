@@ -228,8 +228,12 @@ export function LoginScreen(_props: LoginScreenProps) {
         if (result.lockedSeconds && result.lockedSeconds > 0) {
           setLockedSeconds(result.lockedSeconds);
         }
-        setErrorMessage(result.reason || 'Invalid username or password.');
-        setPassword('');
+        const reasonText = result.reason || 'Invalid username or password.';
+        setErrorMessage(reasonText);
+        // On weak/unstable internet errors, keep typed password so user can tap Sign In again without retyping
+        if (!reasonText.toLowerCase().includes('internet') && !reasonText.toLowerCase().includes('temporarily busy')) {
+          setPassword('');
+        }
         if (turnstileWidgetIdRef.current && window.turnstile) {
           window.turnstile.reset(turnstileWidgetIdRef.current);
           setTurnstileToken('');
