@@ -199,27 +199,27 @@ export function AdminSecurityPanel() {
           <Shield className="w-4 h-4 text-[#16A34A]" />
           <div>
             <h2 className="text-sm font-semibold text-[#0F172A]">
-              {isBoss ? 'Access Control, Unlock & Backup Center' : 'Staff Account Unlock & 2FA Recovery'}
+              {isBoss
+                ? 'Access Control, Unlock & Backup Center'
+                : 'Staff Account Unlock, 2FA & Backup Center'}
             </h2>
             <p className="text-xs text-[#64748B]">
               {isBoss
                 ? 'Unlock staff accounts after failed sign-ins, trigger server backups, and review security events.'
-                : 'Unlock locked staff accounts and devices after failed sign-ins, or reset lost staff 2FA authenticators.'}
+                : 'Unlock locked staff accounts/devices, reset lost staff 2FA, and run encrypted server backups.'}
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {isBoss && (
-            <button
-              type="button"
-              disabled={busyAction === 'backup'}
-              onClick={() => void handleBackupNow()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] text-xs font-semibold cursor-pointer"
-            >
-              <CloudUpload className="w-3.5 h-3.5" />
-              {busyAction === 'backup' ? 'Saving...' : 'Run Server Backup'}
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={busyAction === 'backup'}
+            onClick={() => void handleBackupNow()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] disabled:opacity-50 text-[#052E16] text-xs font-semibold cursor-pointer"
+          >
+            <CloudUpload className="w-3.5 h-3.5" />
+            {busyAction === 'backup' ? 'Saving...' : 'Run Server Backup'}
+          </button>
           <button
             type="button"
             disabled={loading}
@@ -241,7 +241,7 @@ export function AdminSecurityPanel() {
       {status && (
         <>
           {/* Quick Status Indicators */}
-          <div className={`grid grid-cols-1 ${isBoss ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
               <p className="text-[11px] text-[#64748B] font-medium">
                 {isBoss ? 'Locked Entries' : 'Locked Staff Accounts'}
@@ -268,19 +268,17 @@ export function AdminSecurityPanel() {
               </p>
             </div>
 
-            {isBoss && (
-              <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
-                <p className="text-[11px] text-[#64748B] font-medium">Latest Server Backup</p>
-                <p className="text-xs font-bold text-[#0F172A] mt-1 truncate">
-                  {status.lastBackup ? status.lastBackup.backupFile : 'No manual backup run yet'}
-                </p>
-                <p className="text-[11px] text-[#64748B] mt-0.5">
-                  {status.offsiteBackupConfigured
-                    ? 'Off-site cloud copy connected'
-                    : 'Stored on server disk (off-site ready)'}
-                </p>
-              </div>
-            )}
+            <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
+              <p className="text-[11px] text-[#64748B] font-medium">Latest Server Backup</p>
+              <p className="text-xs font-bold text-[#0F172A] mt-1 truncate">
+                {status.lastBackup ? status.lastBackup.backupFile : 'No manual backup run yet'}
+              </p>
+              <p className="text-[11px] text-[#64748B] mt-0.5">
+                {status.offsiteBackupConfigured
+                  ? 'Off-site cloud copy connected'
+                  : 'Stored on server disk (off-site ready)'}
+              </p>
+            </div>
           </div>
 
           {/* Active Lockouts & Immediate Unlock */}

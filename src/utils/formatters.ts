@@ -93,6 +93,27 @@ export function getLocalTimeHm(): string {
   return `${hour}:${minute}`;
 }
 
+/**
+ * Returns true if the given YYYY-MM-DD calendar date falls on Saturday (6) or Sunday (0).
+ */
+export function isWeekendDateIso(isoDate: string): boolean {
+  const parts = String(isoDate || '').split('-').map(Number);
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return false;
+  const dayOfWeek = new Date(parts[0], parts[1] - 1, parts[2]).getDay();
+  return dayOfWeek === 0 || dayOfWeek === 6;
+}
+
+/**
+ * Returns true if current East Africa Time (Tanzania) is at or past the daily absence cutoff
+ * (default 10:30 AM EAT), after which unsigned weekday staff are automatically marked Absent (Hayupo).
+ */
+export function isPastAbsenceCutoffEat(cutoffHour = 10, cutoffMinute = 30): boolean {
+  const { hour, minute } = getTanzaniaDateParts();
+  const h = Number(hour) || 0;
+  const m = Number(minute) || 0;
+  return h * 60 + m >= cutoffHour * 60 + cutoffMinute;
+}
+
 export function getTanzaniaDateTimeLabel(date: Date = new Date()): string {
   const { year, month, day, hour, minute } = getTanzaniaDateParts(date);
   return `${formatReadableDate(`${year}-${month}-${day}`)} • ${hour}:${minute} EAT`;

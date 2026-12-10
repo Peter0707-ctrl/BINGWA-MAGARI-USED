@@ -4,6 +4,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useApp } from '../context/AppContext';
 import { useNotifications } from '../context/NotificationContext';
 import { useLocalTodayIso } from '../hooks/useLocalTodayIso';
+import { isPastAbsenceCutoffEat, isWeekendDateIso } from '../utils/formatters';
 import {
   calculateDistanceMeters,
   evaluateYardBounds,
@@ -29,12 +30,33 @@ export function AttendancePage() {
   const isBoss = currentRole?.id === 'role-boss';
 
   const today = useLocalTodayIso();
+  const [selectedDate, setSelectedDate] = useState(today);
+  const effectiveDate = selectedDate || today;
+  const isTodayWeekend = isWeekendDateIso(today);
+  const isSelectedWeekend = isWeekendDateIso(effectiveDate);
+  const isPastDate = effectiveDate < today;
+  const isAbsentMarkedForDate =
+    !isSelectedWeekend && (isPastDate || (effectiveDate === today && isPastAbsenceCutoffEat(10, 30)));
+
   const myTodayRecord = attendance.find(
     (a) => a.staffId === currentUser?.id && a.date === today
   );
 
-  const todayAllRecords = attendance.filter((a) => a.date === today);
+  const selectedDateRecords = attendance.filter((a) => a.date === effectiveDate);
   const activeStaff = staff.filter((s) => s.status === 'Active' && s.roleId !== 'role-boss');
+
+  const registerStats = activeStaff.reduce(
+    (acc, member) => {
+      const rec = selectedDateRecords.find((r) => r.staffId === member.id);
+      if (rec) acc.present += 1;
+      else if (member.leaveStatus) acc.onLeave += 1;
+      else if (isSelectedWeekend) acc.weekendOptional += 1;
+      else if (isAbsentMarkedForDate) acc.absent += 1;
+      else acc.pending += 1;
+      return acc;
+    },
+    { present: 0, absent: 0, pending: 0, onLeave: 0, weekendOptional: 0 }
+  );
 
   const findNearestOffice = (lat: number, lng: number) => {
     let bestOffice = offices[0];
@@ -121,8 +143,8 @@ export function AttendancePage() {
 
   return (
     <div className="space-y-6">
-      {/* Mandatory Morning Check-In Notice when staff has not signed in today */}
-      {!isBoss && !myTodayRecord?.checkInTime && (
+      {/* Mandatory Morning Check-In Notice on Weekdays (Optional on Weekends) */}
+      {!isBoss && !myTodayRecord?.checkInTime && !isTodayWeekend && (
         <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#F59E0B] p-4 flex items-start gap-3">
           <ShieldCheck className="w-5 h-5 text-[#B45309] shrink-0 mt-0.5" />
           <div>
@@ -130,7 +152,20 @@ export function AttendancePage() {
               Morning Attendance Required Before Starting Work
             </p>
             <p className="text-xs text-[#B45309] mt-0.5">
-              Please tap <strong>Sign In Now</strong> below upon arrival at Bingwa Magari Used. Your workspace menus (Pipeline, Sales, Reports, etc.) will unlock automatically as soon as your morning attendance is recorded for today ({today}).
+              Please tap <strong>Sign In Now</strong> below upon arrival at Bingwa Magari Used. Your workspace menus (Pipeline, Sales, Reports, etc.) will unlock automatically as soon as your morning attendance is recorded for today ({today}). Staff who do not check in by 10:30 AM are automatically marked <strong>Absent (Hayupo)</strong>.
+            </p>
+          </div>
+        </div>
+      )}
+      {!isBoss && !myTodayRecord?.checkInTime && isTodayWeekend && (
+        <div className="rounded-2xl bg-[#F0FDF4] border border-[#BBF7D0] p-4 flex items-start gap-3">
+          <ShieldCheck className="w-5 h-5 text-[#15803D] shrink-0 mt-0.5" />
+          <div>
+            <p className="text-sm font-bold text-[#14532D]">
+              Weekend Shift (Attendance Optional)
+            </p>
+            <p className="text-xs text-[#166534] mt-0.5">
+              Weekend attendance is not mandatory today ({today}). If you are working at the yard today, you can still tap <strong>Sign In Now</strong> below to log your weekend shift.
             </p>
           </div>
         </div>
@@ -206,16 +241,52 @@ export function AttendancePage() {
       <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6">
         {hasPermission('view_all_staff_reports') ? (
           <>
-            <div className="flex items-center justify-between gap-2 mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
               <div>
                 <h2 className="text-base font-semibold text-[#0F172A]">
-                  Today&apos;s Attendance Register
+                  {effectiveDate === today ? "Today's Attendance Register" : `Attendance Register (${effectiveDate})`}
                 </h2>
                 <p className="text-xs text-[#64748B]">
-                  Date: {today} • Showing check-in time &amp; verified distance
+                  {isSelectedWeekend
+                    ? `Weekend (${effectiveDate}) — Optional attendance (staff who came in are marked Present)`
+                    : isAbsentMarkedForDate
+                      ? `Weekday (${effectiveDate}) — Staff without check-in are automatically marked Absent (Hayupo)`
+                      : `Weekday (${effectiveDate}) — Morning check-in window open (auto-marks Absent after 10:30 AM EAT)`}
                 </p>
               </div>
-              <ShieldCheck className="w-5 h-5 text-[#16A34A]" />
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={effectiveDate}
+                  max={today}
+                  onChange={(e) => setSelectedDate(e.target.value || today)}
+                  className="px-2.5 py-1.5 rounded-xl border border-[#CBD5E1] text-xs font-medium text-[#0F172A] bg-white focus:border-[#22C55E] focus:outline-none"
+                />
+                <ShieldCheck className="w-5 h-5 text-[#16A34A]" />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-4">
+              <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-3 py-2.5">
+                <p className="text-[11px] font-medium text-[#166534]">Present</p>
+                <p className="text-lg font-bold text-[#14532D] tabular-nums">{registerStats.present}</p>
+              </div>
+              <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3 py-2.5">
+                <p className="text-[11px] font-medium text-[#991B1B]">Absent (Hayupo)</p>
+                <p className="text-lg font-bold text-[#991B1B] tabular-nums">{registerStats.absent}</p>
+              </div>
+              <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2.5">
+                <p className="text-[11px] font-medium text-[#92400E]">
+                  {isSelectedWeekend ? 'Weekend Optional' : 'Pending Check-In'}
+                </p>
+                <p className="text-lg font-bold text-[#92400E] tabular-nums">
+                  {isSelectedWeekend ? registerStats.weekendOptional : registerStats.pending}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] px-3 py-2.5">
+                <p className="text-[11px] font-medium text-[#475569]">On Leave / Off</p>
+                <p className="text-lg font-bold text-[#0F172A] tabular-nums">{registerStats.onLeave}</p>
+              </div>
             </div>
 
             <div className="overflow-x-auto">
@@ -232,7 +303,7 @@ export function AttendancePage() {
                 <tbody className="divide-y divide-[#E2E8F0] text-xs">
                   {activeStaff.map((member) => {
                     const role = roles.find((r) => r.id === member.roleId);
-                    const rec = todayAllRecords.find((r) => r.staffId === member.id);
+                    const rec = selectedDateRecords.find((r) => r.staffId === member.id);
                     const office = offices.find(
                       (o) => o.id === (rec?.officeId || member.officeId)
                     );
@@ -261,12 +332,16 @@ export function AttendancePage() {
                         <td className="py-3">
                           {rec ? (
                             <StatusBadge variant={rec.status === 'Late' ? 'amber' : 'green'}>
-                              {rec.status}
+                              {isSelectedWeekend ? 'Present (Weekend)' : rec.status}
                             </StatusBadge>
                           ) : member.leaveStatus ? (
                             <StatusBadge variant="amber">{member.leaveStatus}</StatusBadge>
+                          ) : isSelectedWeekend ? (
+                            <StatusBadge variant="neutral">Weekend (Optional)</StatusBadge>
+                          ) : isAbsentMarkedForDate ? (
+                            <StatusBadge variant="red">Absent (Hayupo)</StatusBadge>
                           ) : (
-                            <StatusBadge variant="neutral">Not Checked In</StatusBadge>
+                            <StatusBadge variant="amber">Pending Check-In</StatusBadge>
                           )}
                         </td>
                       </tr>

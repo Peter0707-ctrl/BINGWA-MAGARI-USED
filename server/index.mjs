@@ -3288,8 +3288,8 @@ const server = http.createServer(async (req, res) => {
         scope: bossView ? 'boss' : 'it_staff_only',
         storageEngine: bossView ? storage.engineName : 'managed',
         turnstileEnabled: bossView ? Boolean(TURNSTILE_SECRET_KEY) : false,
-        encryptedBackupsEnabled: bossView ? Boolean(BACKUP_ENCRYPTION_KEY) : false,
-        offsiteBackupConfigured: bossView ? getOffsiteConfig().configured : false,
+        encryptedBackupsEnabled: Boolean(BACKUP_ENCRYPTION_KEY),
+        offsiteBackupConfigured: getOffsiteConfig().configured,
         webhookAlertsConfigured: bossView ? Boolean((process.env.BINGWA_SECURITY_WEBHOOK_URL || '').trim()) : false,
         officeIpWhitelistActive: bossView ? OFFICE_ALLOWED_IPS.length > 0 : false,
         activeLockouts: visibleLockouts,
@@ -3302,7 +3302,7 @@ const server = http.createServer(async (req, res) => {
             email: s.email,
             totpEnabled: Boolean(s.totpEnabled && s.totpSecret),
           })),
-        lastBackup: bossView ? lastBackupMeta : null,
+        lastBackup: lastBackupMeta,
         recentAudit,
       });
       return;
@@ -3479,10 +3479,10 @@ const server = http.createServer(async (req, res) => {
         sendJson(req, res, auth.status, { ok: false, error: auth.error });
         return;
       }
-      if (auth.user && !isBossAccount(auth.user)) {
+      if (!isSecurityAdmin(auth)) {
         sendJson(req, res, 403, {
           ok: false,
-          error: 'Only Director / Boss may trigger server backups.',
+          error: 'Only Director / Boss or IT Support may trigger server backups.',
         });
         return;
       }

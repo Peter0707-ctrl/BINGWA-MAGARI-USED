@@ -1695,14 +1695,14 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       headers: { 'User-Agent': 'sqlmap/1.7', 'X-Forwarded-For': '10.10.0.250' },
     });
 
-    // IT Support security status MUST hide bot/scanner/IP bans and backup metadata
+    // IT Support security status MUST hide bot/scanner/IP bans while exposing server backup status
     const itSecRes = await fetch(`${BASE_URL}/api/admin/security/status`, {
       headers: { Authorization: `Bearer ${itLogin.token}`, 'X-Forwarded-For': itIp, 'X-Device-Fingerprint': itFp },
     });
     assert.equal(itSecRes.status, 200);
     const itSec = await itSecRes.json();
     assert.equal(itSec.scope, 'it_staff_only');
-    assert.equal(itSec.lastBackup, null);
+    assert.equal(itSec.encryptedBackupsEnabled, true);
     assert.equal(
       itSec.activeLockouts.some((l) => l.type === 'ban' || l.type === 'ip'),
       false
@@ -1712,7 +1712,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       false
     );
 
-    // IT Support CANNOT trigger server backups (Boss only) or unlock a bot IP ban
+    // IT Support CAN trigger encrypted server backups, but CANNOT unlock a bot IP ban
     const itBackupRes = await fetch(`${BASE_URL}/api/admin/security/backup-now`, {
       method: 'POST',
       headers: {
@@ -1723,7 +1723,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       },
       body: JSON.stringify({}),
     });
-    assert.equal(itBackupRes.status, 403);
+    assert.equal(itBackupRes.status, 200);
 
     const itBanUnlock = await fetch(`${BASE_URL}/api/admin/security/unlock`, {
       method: 'POST',

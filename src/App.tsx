@@ -11,6 +11,7 @@ import { LanguageProvider } from './context/LanguageContext';
 import { NotificationProvider, useNotifications } from './context/NotificationContext';
 import { useLocalTodayIso } from './hooks/useLocalTodayIso';
 import type { ActivePage } from './types/app';
+import { isWeekendDateIso } from './utils/formatters';
 import { subscribeSystemErrors } from './utils/logger';
 import { canAccessPage } from './utils/permissions';
 import { usePwaInstall } from './utils/pwaInstall';
@@ -151,10 +152,12 @@ function WorkspaceShell() {
   }, [canNativeInstall, currentUser, introDone, isIos, isStandalonePwa, promptDismissed]);
 
   // Mandatory Morning Attendance Check-In Gate:
-  // Every staff member (except Director / Boss) must sign attendance each morning before starting work.
+  // Every staff member (except Director / Boss) must sign attendance on weekdays (Mon–Fri) before starting work.
+  // Weekends (Sat–Sun) are optional: staff are never locked out on weekends, though those who come in can still check in.
   const requiresMorningAttendance = useMemo(() => {
     if (!currentUser) return false;
     if (currentRole?.id === 'role-boss' || currentUser.isPrimaryDirector) return false;
+    if (isWeekendDateIso(todayIso)) return false;
     const checkedInToday = attendance.some(
       (a) => a.staffId === currentUser.id && a.date === todayIso && Boolean(a.checkInTime)
     );
