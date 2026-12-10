@@ -1,5 +1,7 @@
-import { RefreshCw } from 'lucide-react';
+import { Download, RefreshCw } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
+import { useNotifications } from '../context/NotificationContext';
+import { usePwaInstall } from '../utils/pwaInstall';
 import {
   applyPwaUpdate,
   checkForPwaUpdate,
@@ -10,7 +12,32 @@ const COPYRIGHT_YEARS = `2026–${Math.max(2027, new Date().getFullYear())}`;
 
 export function AppFooter() {
   const { t } = useLanguage();
+  const { notify } = useNotifications();
+  const { isInstalled, installApp } = usePwaInstall();
   const { updateAvailable, checking, updating, statusMessage } = usePwaUpdate();
+
+  const handleInstallClick = async () => {
+    const outcome = await installApp();
+    if (outcome === 'accepted') {
+      notify({
+        title: 'App Installed',
+        message: 'Bingwa Magari Used is now pinned to your desktop or home screen.',
+        tone: 'success',
+      });
+    } else if (outcome === 'ios') {
+      notify({
+        title: 'Add to Home Screen',
+        message: 'Tap Share in Safari, then choose "Add to Home Screen".',
+        tone: 'info',
+      });
+    } else if (outcome === 'manual') {
+      notify({
+        title: 'Install App',
+        message: 'Click the Install App icon in your browser address bar to save on this PC.',
+        tone: 'info',
+      });
+    }
+  };
 
   return (
     <footer className="no-print w-full mt-auto pt-6 pb-5 px-3 sm:px-6 border-t border-[#E2E8F0] bg-[#F8FAFC]">
@@ -26,6 +53,19 @@ export function AppFooter() {
           <span>{t('footer_portal')}</span>
           <span aria-hidden="true">•</span>
           <span>&copy; {COPYRIGHT_YEARS} {t('footer_rights')}</span>
+          {!isInstalled && (
+            <>
+              <span aria-hidden="true">•</span>
+              <button
+                type="button"
+                onClick={() => void handleInstallClick()}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#DCFCE7] border border-[#86EFAC] hover:bg-[#BBF7D0] text-[#14532D] text-[11px] font-bold cursor-pointer transition-colors"
+              >
+                <Download className="w-3 h-3" />
+                Install App
+              </button>
+            </>
+          )}
           <span aria-hidden="true">•</span>
           <button
             type="button"

@@ -1,11 +1,12 @@
 {
   "id": "/",
-  "name": "Bingwa Magari Used — Internal Hub",
-  "short_name": "Bingwa Hub",
-  "description": "Private office operations, 50m attendance, Lipa Polepole, fleet, and staff reporting portal for Bingwa Magari Used.",
+  "name": "Bingwa Magari Used",
+  "short_name": "Bingwa Magari",
+  "description": "Operations, attendance, Lipa Polepole, vehicles, and reporting desktop & mobile app for Bingwa Magari Used.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
   "orientation": "any",
   "background_color": "#FFFFFF",
   "theme_color": "#FFFFFF",
@@ -15,19 +16,25 @@
       "src": "/icons/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
     },
     {
       "src": "/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
-      "src": "/favicon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

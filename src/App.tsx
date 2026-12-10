@@ -12,6 +12,7 @@ import { NotificationProvider, useNotifications } from './context/NotificationCo
 import type { ActivePage } from './types/app';
 import { subscribeSystemErrors } from './utils/logger';
 import { canAccessPage } from './utils/permissions';
+import { usePwaInstall } from './utils/pwaInstall';
 
 // Route-level code splitting: staff devices download only the pages they open (faster on 3G/4G mobile)
 const AppointmentsTasksPage = lazy(() =>
@@ -73,24 +74,19 @@ function PageLoadingFallback() {
   );
 }
 
-const PWA_SEEN_KEY = 'bingwa_pwa_prompt_seen';
+const PWA_DISMISSED_SESSION_KEY = 'bingwa_pwa_prompt_dismissed_session';
 
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
-}
-
-function hasSeenPwaPrompt(): boolean {
+function wasPromptDismissedThisSession(): boolean {
   try {
-    return localStorage.getItem(PWA_SEEN_KEY) === '1';
+    return sessionStorage.getItem(PWA_DISMISSED_SESSION_KEY) === '1';
   } catch {
     return false;
   }
 }
 
-function markPwaPromptSeen(): void {
+function markPromptDismissedThisSession(): void {
   try {
-    localStorage.setItem(PWA_SEEN_KEY, '1');
+    sessionStorage.setItem(PWA_DISMISSED_SESSION_KEY, '1');
   } catch {
     // Ignore storage access errors
   }
@@ -109,6 +105,7 @@ function triggerSilentPulse(): void {
 function WorkspaceShell() {
   const { currentUser, currentRole, isInitialized, hasPermission } = useApp();
   const { notify } = useNotifications();
+  const { isInstalled: isStandalonePwa, canNativeInstall, isIos, installApp } = usePwaInstall();
 
   useEffect(() => {
     return subscribeSystemErrors((entry) => {
@@ -123,52 +120,21 @@ function WorkspaceShell() {
   }, [notify]);
   const [activePage, setActivePage] = useState<ActivePage>('dashboard');
   const [introDone, setIntroDone] = useState(false);
-  const [deferredPrompt, setDeferredPrompt] =
-    useState<BeforeInstallPromptEvent | null>(null);
-  const [showOneTimeInstallNotif, setShowOneTimeInstallNotif] = useState(false);
-  const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(() => {
-    try {
-      return window.matchMedia('(display-mode: standalone)').matches;
-    } catch {
-      return false;
-    }
-  });
+  const [promptDismissed, setPromptDismissed] = useState<boolean>(() =>
+    wasPromptDismissedThisSession()
+  );
+  const [installPromptVisible, setInstallPromptVisible] = useState(false);
 
+  // Show the prominent PWA Install card automatically on first open whenever not yet installed as an app
   useEffect(() => {
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-    const onAppInstalled = () => {
-      setDeferredPrompt(null);
-      setIsStandalonePwa(true);
-      setShowOneTimeInstallNotif(false);
-      markPwaPromptSeen();
-      notify({
-        title: 'Desktop App Installed',
-        message: 'Bingwa Auto Hub is now pinned on this device.',
-        tone: 'success',
-      });
-    };
-
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
-    window.addEventListener('appinstalled', onAppInstalled);
-    return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      window.removeEventListener('appinstalled', onAppInstalled);
-    };
-  }, [notify]);
-
-  // Show one-time compact PWA install notification only to users who have not installed or seen it
-  useEffect(() => {
-    if (!introDone || isStandalonePwa || hasSeenPwaPrompt()) return;
+    if (!introDone || isStandalonePwa || promptDismissed) return;
+    const delayMs = canNativeInstall ? 300 : 700;
     const timer = window.setTimeout(() => {
-      setShowOneTimeInstallNotif(true);
-      markPwaPromptSeen();
+      setInstallPromptVisible(true);
       triggerSilentPulse();
-    }, 900);
+    }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [introDone, isStandalonePwa]);
+  }, [canNativeInstall, introDone, isStandalonePwa, promptDismissed]);
 
   const effectivePage: ActivePage = useMemo(() => {
     if (!currentUser) return 'dashboard';
@@ -176,34 +142,37 @@ function WorkspaceShell() {
   }, [activePage, currentRole, currentUser, hasPermission]);
 
   const handleInstallPwa = async () => {
-    markPwaPromptSeen();
-    setShowOneTimeInstallNotif(false);
-    if (!deferredPrompt) {
+    const outcome = await installApp();
+    if (outcome === 'accepted') {
+      setInstallPromptVisible(false);
       notify({
-        title: 'Install from Browser Bar',
-        message: 'Click the Install icon on the right side of your Chrome or Edge address bar.',
+        title: 'App Installed',
+        message: 'Bingwa Magari Used is now installed on this device.',
+        tone: 'success',
+      });
+      return;
+    }
+    if (outcome === 'ios') {
+      notify({
+        title: 'Add to Home Screen',
+        message: 'Tap the Share button at the bottom of Safari, then select "Add to Home Screen".',
         tone: 'info',
       });
       return;
     }
-    try {
-      await deferredPrompt.prompt();
-      const choice = await deferredPrompt.userChoice;
-      if (choice.outcome === 'accepted') {
-        setDeferredPrompt(null);
-      }
-    } catch {
+    if (outcome === 'manual') {
       notify({
         title: 'Install from Browser Bar',
-        message: 'Click the Install icon in your Chrome or Edge address bar.',
+        message: 'Click the Install App icon on the right side of the browser address bar to pin to Desktop.',
         tone: 'info',
       });
     }
   };
 
   const handleDismissInstallNotif = () => {
-    markPwaPromptSeen();
-    setShowOneTimeInstallNotif(false);
+    markPromptDismissedThisSession();
+    setPromptDismissed(true);
+    setInstallPromptVisible(false);
   };
 
   return (
@@ -262,17 +231,17 @@ function WorkspaceShell() {
         </AppLayout>
       )}
 
-      {/* One-time compact silent-vibrating PWA install notification (centered) */}
-      {showOneTimeInstallNotif && !isStandalonePwa && (
-        <div className="no-print fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[320px] max-w-[calc(100vw-2rem)] toast-vibrate bg-white border border-[#86EFAC] rounded-xl p-3 shadow-sm">
+      {/* Prominent Desktop/Mobile PWA Install Banner (appears automatically on first visit until installed) */}
+      {installPromptVisible && !isStandalonePwa && !promptDismissed && (
+        <div className="no-print fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[360px] max-w-[calc(100vw-2rem)] toast-vibrate bg-white border-2 border-[#4ADE80] rounded-2xl p-3.5 shadow-md">
           <div className="flex items-start gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[#DCFCE7] border border-[#BBF7D0] flex items-center justify-center shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-[#DCFCE7] border border-[#BBF7D0] flex items-center justify-center shrink-0">
               <Download className="w-4 h-4 text-[#14532D]" />
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-start justify-between gap-2">
-                <p className="text-xs font-semibold text-[#0F172A] leading-tight">
-                  Install Bingwa Auto Hub
+                <p className="text-xs font-bold text-[#0F172A] leading-tight">
+                  Install Bingwa Magari App
                 </p>
                 <button
                   type="button"
@@ -284,22 +253,24 @@ function WorkspaceShell() {
                 </button>
               </div>
               <p className="text-[11px] text-[#475569] mt-0.5 leading-snug">
-                Pin this office portal to your PC or phone for quick daily access.
+                {isIos
+                  ? 'Add to your Home Screen to open directly as an app without searching in browser.'
+                  : 'Install directly onto your PC desktop or phone so it opens like a regular app — no browser searching needed.'}
               </p>
               <div className="mt-2.5 flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleInstallPwa}
-                  className="px-3 py-1 rounded-lg bg-[#4ADE80] hover:bg-[#22C55E] text-[#052E16] text-[11px] font-semibold cursor-pointer"
+                  onClick={() => void handleInstallPwa()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#4ADE80] hover:bg-[#22C55E] text-[#052E16] text-xs font-bold cursor-pointer"
                 >
-                  Install App
+                  Install App Now
                 </button>
                 <button
                   type="button"
                   onClick={handleDismissInstallNotif}
-                  className="px-2.5 py-1 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-[#475569] text-[11px] font-medium cursor-pointer"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-[#475569] text-[11px] font-medium cursor-pointer"
                 >
-                  Not Now
+                  Later
                 </button>
               </div>
             </div>
