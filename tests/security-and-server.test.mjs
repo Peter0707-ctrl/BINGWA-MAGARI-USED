@@ -56,6 +56,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
         BINGWA_BACKUP_DIR: backupDir,
         BINGWA_SESSION_SECRET: TEST_SESSION_SECRET,
         BINGWA_BACKUP_ENCRYPTION_KEY: TEST_BACKUP_KEY,
+        BINGWA_OFFICE_IPS: '10.10.0.99',
         BINGWA_AUTO_BACKUP_HOURS: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -77,6 +78,8 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
       headers: { 'X-Forwarded-For': '10.10.0.1' },
     });
     assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.dbHealthy, true);
     assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(healthRes.headers.get('x-frame-options'), 'DENY');
     assert.equal(healthRes.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
@@ -168,7 +171,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
           roles: [
             { id: 'role-boss', name: 'Director', department: 'Exec', description: '', permissions: ['view_cost_profit', 'manage_staff_access', 'manage_office_settings', 'view_all_staff_reports'] },
           ],
-          offices: [{ id: 'office-1', name: 'Main Yard', address: 'Dar', lat: -6.8, lng: 39.2, radiusMeters: 50, dailyCheckInCode: 'TEST', allowAuthorizedPcTerminal: true }],
+          offices: [{ id: 'office-1', name: 'Bingwa Magari Used', address: 'Bingwa Magari Used, Magomeni, Dar es Salaam', lat: -6.800694, lng: 39.251889, radiusMeters: 80, dailyCheckInCode: 'TEST', allowAuthorizedPcTerminal: true }],
           staff: [{ id: 'staff-dir-1', fullName: 'Test Director', username: 'director', roleId: 'role-boss', officeId: 'office-1', phone: '+255712000001', email: 'director@company.co.tz', isPrimaryDirector: true, status: 'Active', joinedDate: '2026-12-08' }],
         },
       }),
@@ -191,7 +194,7 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
             { id: 'role-sales', name: 'Sales Agent', department: 'Sales', description: '', permissions: ['view_dashboard', 'manage_sales'] },
             { id: 'role-accountant', name: 'Accountant', department: 'Finance', description: '', permissions: ['view_dashboard', 'view_cost_profit', 'view_all_staff_reports', 'manage_expenses'] },
           ],
-          offices: [{ id: 'office-1', name: 'Main Yard', address: 'Dar', lat: -6.8, lng: 39.2, radiusMeters: 50, dailyCheckInCode: 'TEST', allowAuthorizedPcTerminal: true }],
+          offices: [{ id: 'office-1', name: 'Bingwa Magari Used', address: 'Bingwa Magari Used, Magomeni, Dar es Salaam', lat: -6.800694, lng: 39.251889, radiusMeters: 80, dailyCheckInCode: 'TEST', allowAuthorizedPcTerminal: true }],
           staff: [
             { id: 'staff-dir-1', fullName: 'Test Director', username: 'director', roleId: 'role-boss', officeId: 'office-1', phone: '+255712000001', email: 'director@company.co.tz', isPrimaryDirector: true, status: 'Active', joinedDate: '2026-12-08' },
             { id: 'staff-sales-1', fullName: 'Sales Desk One', username: 'sales1', roleId: 'role-sales', officeId: 'office-1', phone: '+255712000002', email: 'sales1@company.co.tz', pin: 'SalesPass2026!', status: 'Active', joinedDate: '2026-12-08' },
@@ -202,8 +205,8 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
             { id: 'veh-1', make: 'Toyota', model: 'Harrier', year: 2018, plate: 'T 123 ABC', buyingPriceTzs: 25000000, sellingPriceTzs: 31000000, status: 'Available' },
           ],
           sales: [
-            { id: 'sale-1', vehicleId: 'veh-1', salesAgentId: 'staff-sales-1', amountTzs: 31000000, bossProfitTzs: 4500000, bossProfitNote: 'Net after broker' },
-            { id: 'sale-2', vehicleId: 'veh-1', salesAgentId: 'staff-sales-2', amountTzs: 32000000, bossProfitTzs: 5200000, bossProfitNote: 'Desk 2 confidential' },
+            { id: 'sale-1', vehicleId: 'veh-1', salesAgentId: 'staff-sales-1', amountTzs: 31000000, approvalStatus: 'Pending Approval', payments: [{ id: 'pay-1', amountTzs: 10000000, date: '2026-12-08', method: 'Bank Transfer' }], bossProfitTzs: 4500000, bossProfitNote: 'Net after broker' },
+            { id: 'sale-2', vehicleId: 'veh-1', salesAgentId: 'staff-sales-2', amountTzs: 32000000, approvalStatus: 'Approved', payments: [], bossProfitTzs: 5200000, bossProfitNote: 'Desk 2 confidential' },
           ],
           dealFiles: [
             { id: 'deal-1', assignedSalesStaffId: 'staff-sales-1', clientName: 'Desk One Client', clientPhone: '+255700111111', stage: 'At Sales Desk' },
@@ -416,10 +419,15 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     assert.equal(sData.attendance[0].staffId, 'staff-sales-1');
     assert.equal(sData.expenses.length, 0);
 
-    // Malicious Sales Agent tampers via DevTools: overwrites cost, escalates own role to role-boss, edits roles, and pushes filtered arrays
+    // Malicious Sales Agent tampers via DevTools: overwrites cost, escalates own role to role-boss, edits roles,
+    // tries to self-approve their sale, deletes recorded Lipa Polepole payment, marks deal Completed, and forges attendance!
     const tampered = structuredClone(sData);
     tampered.vehicles[0].buyingPriceTzs = 1;
     tampered.sales[0].bossProfitTzs = 0;
+    tampered.sales[0].approvalStatus = 'Approved';
+    tampered.sales[0].payments = [];
+    tampered.dealFiles[0].stage = 'Completed';
+    tampered.attendance[0].checkInTime = '07:00';
     tampered.staff[1].roleId = 'role-boss';
     tampered.roles[1].permissions.push('view_cost_profit');
     tampered.dealFiles.push({
@@ -468,15 +476,211 @@ describe('Bingwa Production Server Security & Integrity Suite', () => {
     const dData = dirJson.state.data;
     assert.equal(dData.vehicles[0].buyingPriceTzs, 25000000);
     assert.equal(dData.sales.length, 2);
-    assert.equal(dData.sales.find((s) => s.id === 'sale-1').bossProfitTzs, 4500000);
+    const s1 = dData.sales.find((s) => s.id === 'sale-1');
+    assert.equal(s1.bossProfitTzs, 4500000);
+    assert.equal(s1.approvalStatus, 'Pending Approval'); // Self-approval blocked!
+    assert.equal(s1.payments.length, 1); // Recorded payment cannot be deleted!
     assert.equal(dData.sales.find((s) => s.id === 'sale-2').bossProfitTzs, 5200000);
     assert.equal(dData.dealFiles.length, 3); // deal-1 + deal-new-from-desk1 + hidden deal-2!
+    assert.equal(dData.dealFiles.find((d) => d.id === 'deal-1').stage, 'At Sales Desk'); // Forged Completed blocked!
     assert.ok(dData.dealFiles.some((d) => d.id === 'deal-2'));
     assert.equal(dData.leads.length, 2);
     assert.equal(dData.attendance.length, 2);
+    assert.equal(dData.attendance.find((a) => a.id === 'att-1').checkInTime, undefined); // Forged checkInTime blocked!
     assert.equal(dData.expenses.length, 1);
     assert.equal(dData.staff[1].roleId, 'role-sales');
     assert.equal(dData.roles[1].permissions.includes('view_cost_profit'), false);
+  });
+
+  it('enforces server-side 80m Bingwa Magari Used GPS geofence, office IP allowlist, and server EAT clock', async () => {
+    const fp = 'att_sales_phone_fp';
+    const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.21', 'X-Device-Fingerprint': fp },
+      body: JSON.stringify({ identifier: 'sales1', password: 'SalesPass2026!' }),
+    });
+    const { token } = await loginRes.json();
+
+    // Outside 80m boundary (~100m South of -6.800694, 39.251889) -> 403 Rejected
+    const outsideRes = await fetch(`${BASE_URL}/api/attendance/check-in`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': '10.10.0.21',
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({
+        officeId: 'office-1',
+        lat: -6.8016,
+        lng: 39.251889,
+        accuracyMeters: 12,
+        verificationMethod: 'GPS Geofence',
+      }),
+    });
+    assert.equal(outsideRes.status, 403);
+
+    // Coarse unreliable GPS accuracy (> 200m) -> 400 Rejected
+    const coarseRes = await fetch(`${BASE_URL}/api/attendance/check-in`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': '10.10.0.21',
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({
+        officeId: 'office-1',
+        lat: -6.800694,
+        lng: 39.251889,
+        accuracyMeters: 450,
+        verificationMethod: 'GPS Geofence',
+      }),
+    });
+    assert.equal(coarseRes.status, 400);
+
+    // Authorized Office PC from non-office IP (home Wi-Fi) -> 403 Rejected
+    const homePcRes = await fetch(`${BASE_URL}/api/attendance/check-in`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': '10.10.0.21',
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({
+        officeId: 'office-1',
+        verificationMethod: 'Authorized Office PC',
+      }),
+    });
+    assert.equal(homePcRes.status, 403);
+
+    // Inside 80m Bingwa Magari Used yard (~33m from pin) -> 200 Accepted with server-stamped time
+    const insideRes = await fetch(`${BASE_URL}/api/attendance/check-in`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': '10.10.0.21',
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({
+        officeId: 'office-1',
+        lat: -6.80045,
+        lng: 39.25205,
+        accuracyMeters: 8,
+        verificationMethod: 'GPS Geofence',
+      }),
+    });
+    assert.equal(insideRes.status, 200);
+    const insideBody = await insideRes.json();
+    assert.equal(insideBody.ok, true);
+    assert.ok(insideBody.record.distanceMeters <= 80);
+    assert.match(insideBody.record.checkInTime, /^\d{2}:\d{2}$/);
+
+    // Check-out also succeeds on server
+    const outRes = await fetch(`${BASE_URL}/api/attendance/check-out`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Forwarded-For': '10.10.0.21',
+        'X-Device-Fingerprint': fp,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(outRes.status, 200);
+    const outBody = await outRes.json();
+    assert.match(outBody.record.checkOutTime, /^\d{2}:\d{2}$/);
+
+    // Whitelisted Office PC IP (10.10.0.99) succeeds for sales2
+    const s2Fp = 'office_pc_fp_99';
+    const s2Login = await (
+      await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.99', 'X-Device-Fingerprint': s2Fp },
+        body: JSON.stringify({ identifier: 'sales2', password: 'SalesTwo2026!' }),
+      })
+    ).json();
+    const officePcOk = await fetch(`${BASE_URL}/api/attendance/check-in`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${s2Login.token}`,
+        'X-Forwarded-For': '10.10.0.99',
+        'X-Device-Fingerprint': s2Fp,
+      },
+      body: JSON.stringify({ officeId: 'office-1', verificationMethod: 'Authorized Office PC' }),
+    });
+    assert.equal(officePcOk.status, 200);
+  });
+
+  it('authenticates via HttpOnly SameSite=Strict cookie, persists revoked JTIs to disk, and supports anti-enumeration password reset', async () => {
+    const cookieFp = 'cookie_browser_fp_007';
+    const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '10.10.0.22',
+        'X-Device-Fingerprint': cookieFp,
+      },
+      body: JSON.stringify({ identifier: 'director', password: 'StrongPassword2026!' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes('bingwa_session='));
+    assert.ok(setCookie.includes('HttpOnly'));
+    assert.ok(setCookie.includes('SameSite=Strict'));
+    const cookiePair = setCookie.split(';')[0];
+
+    // Authenticate GET /api/state using ONLY HttpOnly cookie (NO Authorization header!)
+    const stateWithCookie = await fetch(`${BASE_URL}/api/state`, {
+      headers: {
+        Cookie: cookiePair,
+        'X-Forwarded-For': '10.10.0.22',
+        'X-Device-Fingerprint': cookieFp,
+      },
+    });
+    assert.equal(stateWithCookie.status, 200);
+
+    // Logout revokes cookie, clears it (Max-Age=0), and persists JTI to revoked_sessions.json
+    const logoutRes = await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookiePair,
+        'X-Forwarded-For': '10.10.0.22',
+        'X-Device-Fingerprint': cookieFp,
+      },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.ok((logoutRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
+    assert.equal(fs.existsSync(path.join(dataDir, 'revoked_sessions.json')), true);
+
+    const replayCookie = await fetch(`${BASE_URL}/api/state`, {
+      headers: {
+        Cookie: cookiePair,
+        'X-Forwarded-For': '10.10.0.22',
+        'X-Device-Fingerprint': cookieFp,
+      },
+    });
+    assert.equal(replayCookie.status, 401);
+
+    // Unauthenticated server-side Forgot Password returns uniform anti-enumeration 200 for real & fake accounts
+    const realReset = await fetch(`${BASE_URL}/api/auth/request-reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.23' },
+      body: JSON.stringify({ identifier: 'sales1' }),
+    });
+    const fakeReset = await fetch(`${BASE_URL}/api/auth/request-reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.10.0.23' },
+      body: JSON.stringify({ identifier: 'nonexistent-user-xyz' }),
+    });
+    assert.equal(realReset.status, 200);
+    assert.equal(fakeReset.status, 200);
+    const realBody = await realReset.json();
+    const fakeBody = await fakeReset.json();
+    assert.equal(realBody.message, fakeBody.message);
   });
 
   it('supports TOTP 2FA + recovery codes for Accountant while strictly exempting Director/Boss', async () => {

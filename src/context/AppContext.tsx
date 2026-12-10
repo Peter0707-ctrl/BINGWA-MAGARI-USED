@@ -493,7 +493,10 @@ interface AppContextValue {
     currentPassword: string,
     newPassword: string
   ) => Promise<{ ok: boolean; message: string }>;
-  requestPasswordReset: (identifier: string) => { ok: boolean; message: string };
+  requestPasswordReset: (
+    identifier: string,
+    honeypot?: string
+  ) => Promise<{ ok: boolean; message: string }>;
   resetStaffPassword: (
     staffId: string,
     newPassword: string
@@ -502,9 +505,12 @@ interface AppContextValue {
   recordCheckIn: (input: {
     officeId: string;
     distanceMeters: number;
+    lat?: number;
+    lng?: number;
+    accuracyMeters?: number;
     verificationMethod: AttendanceRecord['verificationMethod'];
-  }) => { ok: boolean; message: string };
-  recordCheckOut: () => void;
+  }) => Promise<{ ok: boolean; message: string }>;
+  recordCheckOut: () => Promise<void>;
   addStaffMember: (input: {
     fullName: string;
     username?: string;
@@ -1495,7 +1501,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           address: sanitizeText(input.officeAddress, 240),
           lat: input.officeLat,
           lng: input.officeLng,
-          radiusMeters: Math.max(15, Math.min(500, Math.round(input.officeRadiusMeters) || 50)),
+          radiusMeters: Math.max(15, Math.min(500, Math.round(input.officeRadiusMeters) || 80)),
           dailyCheckInCode: `OFFICE-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
           allowAuthorizedPcTerminal: true,
         };
@@ -1855,9 +1861,42 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const requestPasswordReset = useCallback(
-    (identifier: string) => {
-      const normalized = identifier.trim().toLowerCase();
-      const compactPhone = identifier.replace(/\s+/g, '');
+    async (identifier: string, honeypot?: string) => {
+      const cleanId = identifier.trim();
+      if (!cleanId) {
+        return { ok: false, message: 'Enter your username, email, or phone number.' };
+      }
+
+      // Server-backed mode: submit directly to rate-limited anti-enumeration server endpoint (works on wiped shared PCs)
+      if (serverInitialized) {
+        const res = await apiRequest<{ ok?: boolean; message?: string }>(
+          '',
+          '/api/auth/request-reset',
+          {
+            method: 'POST',
+            token: null,
+            body: { identifier: cleanId, website: honeypot || '' },
+            timeoutMs: 8000,
+          }
+        );
+        if (res.ok) {
+          return {
+            ok: true,
+            message:
+              res.data?.message ||
+              'If an active account matches those details, a password reset request has been sent to IT Support.',
+          };
+        }
+        if (res.status !== 0) {
+          return {
+            ok: false,
+            message: res.error || 'Could not submit reset request right now.',
+          };
+        }
+      }
+
+      const normalized = cleanId.toLowerCase();
+      const compactPhone = cleanId.replace(/\s+/g, '');
       const found = state.staff.find(
         (s) =>
           s.username?.toLowerCase() === normalized ||
@@ -1921,7 +1960,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         message: `Reset request sent to IT Support for ${found.fullName}. Contact IT to receive your new password.`,
       };
     },
-    [appendActivity, notify, state.roles, state.staff]
+    [appendActivity, notify, serverInitialized, state.roles, state.staff]
   );
 
   const resetStaffPassword = useCallback(
@@ -2096,13 +2135,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [notify, serverInitialized, wipeSharedBrowserCacheIfServerBacked]);
 
   const recordCheckIn = useCallback(
-    ({
+    async ({
       officeId,
       distanceMeters,
+      lat,
+      lng,
+      accuracyMeters,
       verificationMethod,
     }: {
       officeId: string;
       distanceMeters: number;
+      lat?: number;
+      lng?: number;
+      accuracyMeters?: number;
       verificationMethod: AttendanceRecord['verificationMethod'];
     }) => {
       if (!currentUser) {
@@ -2114,18 +2159,81 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return { ok: false, message: 'Selected office branch could not be found.' };
       }
 
+      // Authoritative server-side geofence & server-clock check-in when server-connected
+      if (serverInitialized || Boolean(getStoredServerToken())) {
+        const res = await apiRequest<{
+          ok?: boolean;
+          alreadyCheckedIn?: boolean;
+          record?: AttendanceRecord;
+          log?: ActivityLog;
+          revision?: number;
+          message?: string;
+        }>('', '/api/attendance/check-in', {
+          method: 'POST',
+          body: {
+            officeId: office.id,
+            lat,
+            lng,
+            accuracyMeters,
+            verificationMethod,
+          },
+          timeoutMs: 10_000,
+        });
+
+        if (res.ok && res.data?.record) {
+          if (typeof res.data.revision === 'number') {
+            serverRevisionRef.current = res.data.revision;
+          }
+          const serverRec = res.data.record;
+          const serverLog = res.data.log;
+          if (!res.data.alreadyCheckedIn) {
+            skipNextAutoPushRef.current = true;
+            setState((prev) => ({
+              ...prev,
+              attendance: prev.attendance.some((a) => a.id === serverRec.id)
+                ? prev.attendance
+                : [serverRec, ...prev.attendance],
+              activityLogs: serverLog ? [serverLog, ...prev.activityLogs] : prev.activityLogs,
+            }));
+          }
+          notify({
+            title: res.data.alreadyCheckedIn ? 'Already Signed In Today' : 'Attendance Recorded',
+            message:
+              res.data.message ||
+              `Checked in at ${office.name} (${serverRec.checkInTime}).`,
+            tone: res.data.alreadyCheckedIn ? 'info' : 'success',
+          });
+          return {
+            ok: true,
+            message: res.data.message || `Checked in at ${serverRec.checkInTime}.`,
+          };
+        }
+
+        if (res.status !== 0) {
+          const msg =
+            res.error ||
+            `You are outside the authorized ${office.radiusMeters}m area for ${office.name}.`;
+          notify({
+            title: 'Check-In Rejected',
+            message: msg,
+            tone: 'danger',
+          });
+          return { ok: false, message: msg };
+        }
+      }
+
       if (
         verificationMethod !== 'Authorized Office PC' &&
         distanceMeters > office.radiusMeters
       ) {
         notify({
           title: 'Invalid Check-In Location',
-          message: `You are outside the authorized area for ${office.name}. Please sign in from the office.`,
+          message: `You are outside the authorized ${office.radiusMeters}m area for ${office.name}. Please sign in from the yard.`,
           tone: 'danger',
         });
         return {
           ok: false,
-          message: `You are outside the authorized area for ${office.name}.`,
+          message: `You are outside the authorized ${office.radiusMeters}m area for ${office.name}.`,
         };
       }
 
@@ -2181,11 +2289,49 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       return { ok: true, message: `Checked in at ${time} (${distanceMeters}m).` };
     },
-    [appendActivity, currentUser, notify, state.attendance, state.offices]
+    [appendActivity, currentUser, notify, serverInitialized, state.attendance, state.offices]
   );
 
-  const recordCheckOut = useCallback(() => {
+  const recordCheckOut = useCallback(async () => {
     if (!currentUser) return;
+
+    if (serverInitialized || Boolean(getStoredServerToken())) {
+      const res = await apiRequest<{
+        ok?: boolean;
+        record?: AttendanceRecord;
+        revision?: number;
+      }>('', '/api/attendance/check-out', {
+        method: 'POST',
+        body: {},
+        timeoutMs: 10_000,
+      });
+      if (res.ok && res.data?.record) {
+        if (typeof res.data.revision === 'number') {
+          serverRevisionRef.current = res.data.revision;
+        }
+        const updated = res.data.record;
+        skipNextAutoPushRef.current = true;
+        setState((prev) => ({
+          ...prev,
+          attendance: prev.attendance.map((a) => (a.id === updated.id ? updated : a)),
+        }));
+        notify({
+          title: 'Shift Signed Out',
+          message: `Check-out time saved at ${updated.checkOutTime}.`,
+          tone: 'success',
+        });
+        return;
+      }
+      if (res.status !== 0) {
+        notify({
+          title: 'Sign-Out Failed',
+          message: res.error || 'Could not record sign-out.',
+          tone: 'warning',
+        });
+        return;
+      }
+    }
+
     const today = getLocalTodayIso();
     const time = getLocalTimeHm();
     const existing = state.attendance.find(
@@ -2221,7 +2367,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       message: `Check-out time saved at ${time}.`,
       tone: 'success',
     });
-  }, [appendActivity, currentUser, notify, state.attendance]);
+  }, [appendActivity, currentUser, notify, serverInitialized, state.attendance]);
 
   const addStaffMember = useCallback(
     async (input: {
@@ -2730,7 +2876,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         address: input.address.trim(),
         lat: input.lat,
         lng: input.lng,
-        radiusMeters: input.radiusMeters || 50,
+        radiusMeters: input.radiusMeters || 80,
         dailyCheckInCode: `BMU-${Math.floor(100 + Math.random() * 899)}`,
         allowAuthorizedPcTerminal: true,
       };

@@ -25,12 +25,17 @@ const BACKUP_DIR = path.resolve(process.env.BINGWA_BACKUP_DIR || path.join(__dir
 const STATE_FILE = path.join(DATA_DIR, 'bingwa_db.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session_secret');
 const LOCKOUT_FILE = path.join(DATA_DIR, 'security_lockouts.json');
+const REVOKED_FILE = path.join(DATA_DIR, 'revoked_sessions.json');
 const AUDIT_LOG_FILE = path.join(DATA_DIR, 'security_audit.jsonl');
 
 const PORT = Number(process.env.PORT || 4000);
 const HOST = process.env.HOST || '0.0.0.0';
 const API_TOKEN = (process.env.BINGWA_API_TOKEN || '').trim();
 const CORS_ORIGIN = (process.env.BINGWA_CORS_ORIGIN || '').trim();
+const OFFICE_ALLOWED_IPS = (process.env.BINGWA_OFFICE_IPS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 const TURNSTILE_SECRET_KEY = (process.env.BINGWA_TURNSTILE_SECRET_KEY || '').trim();
 const TURNSTILE_SITE_KEY = (
   process.env.BINGWA_TURNSTILE_SITE_KEY ||
@@ -38,11 +43,12 @@ const TURNSTILE_SITE_KEY = (
   ''
 ).trim();
 const MAX_BODY_BYTES = Number(process.env.BINGWA_MAX_BODY_BYTES || 60 * 1024 * 1024);
-const MAX_AUTH_BODY_BYTES = 8 * 1024; // Strict 8 KB cap on login payloads
+const MAX_AUTH_BODY_BYTES = 8 * 1024; // Strict 8 KB cap on auth payloads
 const AUTO_BACKUP_HOURS = Number(
   process.env.BINGWA_AUTO_BACKUP_HOURS !== undefined ? process.env.BINGWA_AUTO_BACKUP_HOURS : 24
 );
 
+const SESSION_COOKIE_NAME = 'bingwa_session';
 const PBKDF2_ITERATIONS = 100_000;
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8-hour shift token
 const CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5-minute 2FA challenge token
@@ -52,6 +58,13 @@ const LOGIN_LOCKOUT_MS = 30 * 60 * 1000; // 30-minute lockout
 const SCANNER_BAN_MS = 60 * 60 * 1000; // 60-minute IP ban for exploit scanners
 const API_RATE_WINDOW_MS = 60 * 1000; // 1 minute
 const API_RATE_MAX_REQUESTS = 300;
+const RESET_RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const RESET_RATE_MAX_REQUESTS = 5;
+
+// Default Bingwa Magari Used yard coordinates: 6°48'02.5"S 39°15'06.8"E (80m length & width)
+const DEFAULT_YARD_NAME = 'Bingwa Magari Used';
+const DEFAULT_YARD_RADIUS_METERS = 80;
+const MAX_ACCEPTABLE_GPS_ACCURACY_METERS = 200;
 
 const SCANNER_UA_REGEX =
   /\b(sqlmap|nikto|masscan|zgrab|nmap|hydra|gobuster|dirbuster|nuclei|acunetix|wpscan|havij|nessus)\b/i;
@@ -78,6 +91,7 @@ const CRITICAL_ALERT_EVENTS = new Set([
   'SCANNER_IP_BANNED',
   'TOKEN_FINGERPRINT_MISMATCH',
   'TOKEN_FINGERPRINT_MISSING',
+  'OFFICE_PC_IP_REJECTED',
   'OFFSITE_BACKUP_FAILED',
 ]);
 
@@ -122,14 +136,15 @@ const storage = createStorageEngine({
   dataDir: DATA_DIR,
   stateFile: STATE_FILE,
   lockoutFile: LOCKOUT_FILE,
+  revokedFile: REVOKED_FILE,
   auditLogFile: AUDIT_LOG_FILE,
   loginLockoutMs: LOGIN_LOCKOUT_MS,
   logServer,
 });
 
 const lockoutStore = storage.lockoutMap;
-const revokedSessionJtis = new Set();
 const apiRateStore = new Map();
+const resetRateStore = new Map();
 const scannerProbeHits = new Map();
 let lastBackupMeta = null;
 
@@ -205,6 +220,105 @@ function getDeviceFingerprintHeader(req) {
 
 function getDeviceLabelHeader(req) {
   return String(req.headers['x-device-label'] || 'Unknown Device').slice(0, 64);
+}
+
+function parseCookies(req) {
+  const raw = String(req.headers.cookie || '');
+  const map = {};
+  if (!raw) return map;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        map[key] = decodeURIComponent(val);
+      } catch {
+        map[key] = val;
+      }
+    }
+  }
+  return map;
+}
+
+function buildSessionSetCookieHeader(req, token) {
+  const isHttps = req.headers['x-forwarded-proto'] === 'https' || Boolean(req.socket?.encrypted);
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/api',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function buildClearSessionCookieHeader(req) {
+  const isHttps = req.headers['x-forwarded-proto'] === 'https' || Boolean(req.socket?.encrypted);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/api',
+    'Max-Age=0',
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+// Server-authoritative Dar es Salaam (EAT, UTC+3) date & time for tamper-proof attendance logs
+function getTanzaniaServerDateTime() {
+  const now = new Date();
+  const eatMs = now.getTime() + 3 * 60 * 60 * 1000;
+  const eat = new Date(eatMs);
+  const y = eat.getUTCFullYear();
+  const m = String(eat.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(eat.getUTCDate()).padStart(2, '0');
+  const hh = String(eat.getUTCHours()).padStart(2, '0');
+  const mm = String(eat.getUTCMinutes()).padStart(2, '0');
+  return {
+    dateIso: `${y}-${m}-${d}`,
+    timeHm: `${hh}:${mm}`,
+    hour: eat.getUTCHours(),
+    minute: eat.getUTCMinutes(),
+  };
+}
+
+// Authoritative server-side geofence math: checks BOTH Haversine distance AND 80m N/S length & E/W width
+function evaluateYardGeofence(userLat, userLng, yardLat, yardLng, limitMeters = DEFAULT_YARD_RADIUS_METERS) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(userLat - yardLat);
+  const dLng = toRad(userLng - yardLng);
+  const avgLat = toRad((userLat + yardLat) / 2);
+
+  const northSouthMeters = Math.round(Math.abs(dLat * R) * 10) / 10;
+  const eastWestMeters = Math.round(Math.abs(dLng * Math.cos(avgLat) * R) * 10) / 10;
+
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(yardLat)) *
+      Math.cos(toRad(userLat)) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const distanceMeters = Math.round(R * c * 10) / 10;
+
+  const maxLimit = Math.max(15, Math.min(500, Number(limitMeters) || DEFAULT_YARD_RADIUS_METERS));
+  const withinLength = northSouthMeters <= maxLimit;
+  const withinWidth = eastWestMeters <= maxLimit;
+  const inside = withinLength && withinWidth && distanceMeters <= maxLimit;
+
+  return {
+    inside,
+    distanceMeters,
+    northSouthMeters,
+    eastWestMeters,
+    limitMeters: maxLimit,
+  };
 }
 
 function checkRateLimit(store, key, maxHits, windowMs) {
@@ -356,6 +470,7 @@ function buildSecurityHeaders(req) {
     const allowedOrigins = CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
     if (reqOrigin && allowedOrigins.includes(reqOrigin)) {
       headers['Access-Control-Allow-Origin'] = reqOrigin;
+      headers['Access-Control-Allow-Credentials'] = 'true';
       headers.Vary = 'Origin';
     } else if (allowedOrigins.length === 1 && allowedOrigins[0] !== '*') {
       headers['Access-Control-Allow-Origin'] = allowedOrigins[0];
@@ -459,7 +574,7 @@ function verifySessionToken(token) {
   const payload = verifySignedPayload(token);
   if (!payload || typeof payload.sub !== 'string') return null;
   if (payload.purpose && payload.purpose !== 'session') return null;
-  if (payload.jti && revokedSessionJtis.has(payload.jti)) return null;
+  if (payload.jti && storage.isSessionRevoked(payload.jti)) return null;
   return payload;
 }
 
@@ -499,7 +614,7 @@ function getStaffList(db) {
 }
 
 function userHasPermission(db, user, perm) {
-  if (!user) return true; // Machine API token
+  if (!user) return true;
   if (user.roleId === 'role-boss') return true;
   const data = getDbData(db);
   const roles = Array.isArray(data?.roles) ? data.roles : [];
@@ -515,6 +630,10 @@ function buildAccessContext(db, user) {
       roleId: 'role-boss',
       isFullAccess: true,
       canViewCostProfit: true,
+      canApproveSales: true,
+      canApproveExpenses: true,
+      canManageLipa: true,
+      canManageSales: true,
       canManageStaff: true,
       canManageOfficeSettings: true,
       canSeeAllSales: true,
@@ -526,15 +645,15 @@ function buildAccessContext(db, user) {
   const isBoss = user.roleId === 'role-boss';
   const isFullAccess = isBoss || userHasPermission(db, user, 'view_all_staff_reports');
   const canViewCostProfit = isBoss || userHasPermission(db, user, 'view_cost_profit');
+  const canApproveSales = isBoss || userHasPermission(db, user, 'approve_sales');
+  const canApproveExpenses = isBoss || canApproveSales || canViewCostProfit;
+  const canManageLipa = isBoss || userHasPermission(db, user, 'manage_lipa_polepole');
+  const canManageSales = isBoss || userHasPermission(db, user, 'manage_sales');
   const canManageStaff = isBoss || userHasPermission(db, user, 'manage_staff_access');
   const canManageOfficeSettings = isBoss || userHasPermission(db, user, 'manage_office_settings');
-  const canSeeAllSales =
-    isFullAccess ||
-    userHasPermission(db, user, 'manage_lipa_polepole') ||
-    userHasPermission(db, user, 'approve_sales');
+  const canSeeAllSales = isFullAccess || canManageLipa || canApproveSales;
   const canSeeExpenses = isFullAccess || userHasPermission(db, user, 'manage_expenses');
-  const canSeeReconciliations =
-    isFullAccess || canViewCostProfit || userHasPermission(db, user, 'manage_lipa_polepole');
+  const canSeeReconciliations = isFullAccess || canViewCostProfit || canManageLipa;
   const canSeeRecycleBin = isBoss || canManageOfficeSettings;
 
   return {
@@ -543,6 +662,10 @@ function buildAccessContext(db, user) {
     roleId: user.roleId,
     isFullAccess,
     canViewCostProfit,
+    canApproveSales,
+    canApproveExpenses,
+    canManageLipa,
+    canManageSales,
     canManageStaff,
     canManageOfficeSettings,
     canSeeAllSales,
@@ -626,7 +749,6 @@ function sanitizeStaffForStorage(incomingStaff, existingStaff) {
       sanitized.passwordHash = resolvedHash;
     }
 
-    // Preserve server-managed 2FA secrets (Boss is always exempt)
     if (isBossAccount(sanitized)) {
       delete sanitized.totpEnabled;
       delete sanitized.totpSecret;
@@ -740,7 +862,8 @@ function sanitizeStateForClient(db, ctx) {
   return sanitizeInner(db);
 }
 
-// Preserve shielded fields, prevent privilege escalation, AND safely merge row-isolated collections on PUT /api/state
+// Preserve shielded fields, enforce financial state-machine locks, lock server attendance,
+// prevent privilege escalation, AND safely merge row-isolated collections on PUT /api/state
 function preserveShieldedFields(incomingInner, existingInner, ctx) {
   if (!existingInner || !ctx) return incomingInner;
   let next = { ...incomingInner };
@@ -749,9 +872,6 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
   if (!ctx.isFullAccess) {
     next.dealFiles = mergeVisibleWithHidden(next.dealFiles, existingInner.dealFiles, (d) =>
       canSeeDeal(d, ctx)
-    );
-    next.attendance = mergeVisibleWithHidden(next.attendance, existingInner.attendance, (a) =>
-      canSeeAttendance(a, ctx)
     );
     next.activityLogs = mergeVisibleWithHidden(next.activityLogs, existingInner.activityLogs, (l) =>
       canSeeActivityLog(l, ctx)
@@ -775,58 +895,124 @@ function preserveShieldedFields(incomingInner, existingInner, ctx) {
     next.recycleBin = existingInner.recycleBin;
   }
 
-  // 2. Preserve secret costs & boss profits for roles without view_cost_profit
-  if (!ctx.canViewCostProfit) {
+  // 2. Tamper-proof Attendance Lock: non-admins cannot forge or backdate attendance via PUT /api/state
+  // (All real check-ins & check-outs MUST go through server-verified /api/attendance/check-in & /check-out)
+  if (!ctx.isFullAccess && !ctx.canManageStaff && Array.isArray(existingInner.attendance)) {
+    next.attendance = existingInner.attendance;
+  }
+
+  // 3. Financial State-Machine Integrity Locks (prevents self-approval & payment tampering via DevTools)
+  const existingSaleById = new Map(
+    (Array.isArray(existingInner.sales) ? existingInner.sales : []).map((s) => [s.id, s])
+  );
+  const existingDealById = new Map(
+    (Array.isArray(existingInner.dealFiles) ? existingInner.dealFiles : []).map((d) => [d.id, d])
+  );
+  const existingExpenseById = new Map(
+    (Array.isArray(existingInner.expenses) ? existingInner.expenses : []).map((e) => [e.id, e])
+  );
+
+  if (Array.isArray(next.sales)) {
+    next.sales = next.sales.map((sale) => {
+      const prev = existingSaleById.get(sale.id);
+      const guarded = { ...sale };
+
+      // 3a. Sales approval lock: non-approvers cannot self-approve or decline sales
+      if (!ctx.canApproveSales) {
+        if (prev) {
+          guarded.approvalStatus = prev.approvalStatus;
+          if (prev.approvedByStaffId !== undefined) guarded.approvedByStaffId = prev.approvedByStaffId;
+          if (prev.approvedAt !== undefined) guarded.approvedAt = prev.approvedAt;
+        } else if (guarded.approvalStatus === 'Approved' || guarded.approvalStatus === 'Declined') {
+          guarded.approvalStatus = 'Pending Approval';
+          delete guarded.approvedByStaffId;
+          delete guarded.approvedAt;
+        }
+      }
+
+      // 3b. Append-only Lipa Polepole payment ledger protection for non-Boss callers
+      if (prev && Array.isArray(prev.payments) && ctx.roleId !== 'role-boss') {
+        const canAddPayments = ctx.canManageLipa || ctx.canApproveSales || ctx.canManageSales;
+        if (!canAddPayments) {
+          guarded.payments = prev.payments;
+          guarded.paidAmountTzs = prev.paidAmountTzs;
+        } else {
+          const incomingPayments = Array.isArray(guarded.payments) ? guarded.payments : [];
+          const existingPayIds = new Set(prev.payments.map((p) => p.id));
+          // Keep every previously recorded payment untouched; only allow appending genuine new payments
+          const newlyAdded = incomingPayments.filter((p) => p && p.id && !existingPayIds.has(p.id));
+          guarded.payments = [...prev.payments, ...newlyAdded];
+        }
+      }
+
+      // 3c. Secret boss profit shielding
+      if (!ctx.canViewCostProfit && prev) {
+        guarded.bossProfitTzs = prev.bossProfitTzs;
+        guarded.bossProfitNote = prev.bossProfitNote;
+        guarded.bossProfitUpdatedAt = prev.bossProfitUpdatedAt;
+      }
+
+      return guarded;
+    });
+  }
+
+  if (Array.isArray(next.dealFiles)) {
+    next.dealFiles = next.dealFiles.map((deal) => {
+      const prev = existingDealById.get(deal.id);
+      const guarded = { ...deal };
+      // Non-approvers cannot mark a deal Completed or forge Boss approval metadata
+      if (!ctx.canApproveSales) {
+        if (prev) {
+          if (guarded.stage === 'Completed' && prev.stage !== 'Completed') {
+            guarded.stage = prev.stage;
+          }
+          guarded.bossApprovedAt = prev.bossApprovedAt;
+          guarded.bossApprovedByStaffId = prev.bossApprovedByStaffId;
+        } else if (guarded.stage === 'Completed') {
+          guarded.stage = 'At Boss Review';
+          delete guarded.bossApprovedAt;
+          delete guarded.bossApprovedByStaffId;
+        }
+      }
+      if (!ctx.canViewCostProfit && prev) {
+        guarded.bossProfitTzs = prev.bossProfitTzs;
+        guarded.bossProfitNote = prev.bossProfitNote;
+      }
+      return guarded;
+    });
+  }
+
+  if (!ctx.canApproveExpenses && Array.isArray(next.expenses)) {
+    next.expenses = next.expenses.map((exp) => {
+      const prev = existingExpenseById.get(exp.id);
+      if (prev) {
+        return { ...exp, status: prev.status };
+      }
+      if (exp.status === 'Approved') {
+        return { ...exp, status: 'Pending' };
+      }
+      return exp;
+    });
+  }
+
+  // 4. Preserve secret vehicle buying costs for roles without view_cost_profit
+  if (!ctx.canViewCostProfit && Array.isArray(next.vehicles)) {
     const existingVehById = new Map(
       (Array.isArray(existingInner.vehicles) ? existingInner.vehicles : []).map((v) => [v.id, v])
     );
-    const existingSaleById = new Map(
-      (Array.isArray(existingInner.sales) ? existingInner.sales : []).map((s) => [s.id, s])
-    );
-    const existingDealById = new Map(
-      (Array.isArray(existingInner.dealFiles) ? existingInner.dealFiles : []).map((d) => [d.id, d])
-    );
-
-    next.vehicles = Array.isArray(next.vehicles)
-      ? next.vehicles.map((v) => {
-          const prev = existingVehById.get(v.id);
-          return prev ? { ...v, buyingPriceTzs: prev.buyingPriceTzs } : v;
-        })
-      : next.vehicles;
-    next.sales = Array.isArray(next.sales)
-      ? next.sales.map((s) => {
-          const prev = existingSaleById.get(s.id);
-          return prev
-            ? {
-                ...s,
-                bossProfitTzs: prev.bossProfitTzs,
-                bossProfitNote: prev.bossProfitNote,
-                bossProfitUpdatedAt: prev.bossProfitUpdatedAt,
-              }
-            : s;
-        })
-      : next.sales;
-    next.dealFiles = Array.isArray(next.dealFiles)
-      ? next.dealFiles.map((d) => {
-          const prev = existingDealById.get(d.id);
-          return prev
-            ? {
-                ...d,
-                bossProfitTzs: prev.bossProfitTzs,
-                bossProfitNote: prev.bossProfitNote,
-              }
-            : d;
-        })
-      : next.dealFiles;
+    next.vehicles = next.vehicles.map((v) => {
+      const prev = existingVehById.get(v.id);
+      return prev ? { ...v, buyingPriceTzs: prev.buyingPriceTzs } : v;
+    });
   }
 
-  // 3. Prevent privilege escalation: non-admins cannot modify roles or office GPS settings
+  // 5. Prevent privilege escalation: non-admins cannot modify roles or office GPS settings
   if (!ctx.canManageOfficeSettings) {
     if (Array.isArray(existingInner.roles)) next.roles = existingInner.roles;
     if (Array.isArray(existingInner.offices)) next.offices = existingInner.offices;
   }
 
-  // 4. Prevent staff tampering: non-admins cannot add/remove staff or escalate role/status
+  // 6. Prevent staff tampering: non-admins cannot add/remove staff or escalate role/status
   if (!ctx.canManageStaff && Array.isArray(existingInner.staff)) {
     const incomingStaffById = new Map(
       (Array.isArray(next.staff) ? next.staff : []).map((s) => [s.id, s])
@@ -882,34 +1068,51 @@ async function writeDb(payload, accessCtx = null) {
   return storage.saveState(secured);
 }
 
-async function mutateUserRecord(userId, updater) {
+async function mutateDbInner(mutator) {
   const db = readDb();
   if (!db) return null;
   const isEnvelope = 'data' in db && db.data && typeof db.data === 'object';
   const inner = isEnvelope ? db.data : db;
-  if (!Array.isArray(inner.staff)) return null;
+  const nextInner = mutator({ ...inner });
+  if (!nextInner) return null;
+  const nextPayload = isEnvelope ? { ...db, data: nextInner } : nextInner;
+  return writeDb(nextPayload, null);
+}
+
+async function mutateUserRecord(userId, updater) {
   let updatedUser = null;
-  const nextStaff = inner.staff.map((member) => {
-    if (member.id !== userId) return member;
-    updatedUser = updater({ ...member });
-    return updatedUser;
+  const saved = await mutateDbInner((inner) => {
+    if (!Array.isArray(inner.staff)) return null;
+    const nextStaff = inner.staff.map((member) => {
+      if (member.id !== userId) return member;
+      updatedUser = updater({ ...member });
+      return updatedUser;
+    });
+    if (!updatedUser) return null;
+    return { ...inner, staff: nextStaff };
   });
-  if (!updatedUser) return null;
-  const nextPayload = isEnvelope
-    ? { ...db, data: { ...inner, staff: nextStaff } }
-    : { ...inner, staff: nextStaff };
-  await writeDb(nextPayload, null);
-  return updatedUser;
+  return saved ? updatedUser : null;
 }
 
 function authenticateRequest(req) {
   const auth = String(req.headers.authorization || '').trim();
-  if (!auth.startsWith('Bearer ')) {
+  const cookies = parseCookies(req);
+  let token = '';
+  let authSource = 'none';
+
+  if (auth.startsWith('Bearer ')) {
+    token = auth.slice('Bearer '.length).trim();
+    authSource = 'bearer';
+  } else if (cookies[SESSION_COOKIE_NAME]) {
+    token = cookies[SESSION_COOKIE_NAME].trim();
+    authSource = 'cookie';
+  }
+
+  if (!token) {
     return { ok: false, status: 401, error: 'Authentication required. Please sign in.' };
   }
-  const token = auth.slice('Bearer '.length).trim();
 
-  if (API_TOKEN) {
+  if (API_TOKEN && authSource === 'bearer') {
     const a = Buffer.from(token, 'utf8');
     const b = Buffer.from(API_TOKEN, 'utf8');
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
@@ -926,7 +1129,7 @@ function authenticateRequest(req) {
   const reqFp = getDeviceFingerprintHeader(req);
   if (session.fp) {
     if (!reqFp) {
-      if (session.jti) revokedSessionJtis.add(session.jti);
+      if (session.jti) storage.revokeSessionJti(session.jti, session.exp);
       appendSecurityAudit('TOKEN_FINGERPRINT_MISSING', {
         userId: session.sub,
         ip: getClientIp(req),
@@ -942,7 +1145,7 @@ function authenticateRequest(req) {
     const a = Buffer.from(session.fp, 'utf8');
     const b = Buffer.from(reqFp, 'utf8');
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      if (session.jti) revokedSessionJtis.add(session.jti);
+      if (session.jti) storage.revokeSessionJti(session.jti, session.exp);
       appendSecurityAudit('TOKEN_FINGERPRINT_MISMATCH', {
         userId: session.sub,
         ip: getClientIp(req),
@@ -966,12 +1169,12 @@ function authenticateRequest(req) {
   if (user.status === 'Revoked') {
     return { ok: false, status: 403, error: 'Your access has been revoked by Management.' };
   }
-  return { ok: true, mode: 'session', user, session, db };
+  return { ok: true, mode: authSource, user, session, db };
 }
 
 function isSecurityAdmin(auth) {
   if (!auth.ok) return false;
-  if (!auth.user) return true; // Machine API token
+  if (!auth.user) return true;
   return auth.user.roleId === 'role-boss' || auth.user.roleId === 'role-it';
 }
 
@@ -1135,13 +1338,16 @@ const server = http.createServer(async (req, res) => {
         const needsJsonBody =
           pathname === '/api/auth/login' ||
           pathname === '/api/auth/setup' ||
+          pathname === '/api/auth/request-reset' ||
           pathname === '/api/state' ||
+          pathname.startsWith('/api/attendance/') ||
           pathname.startsWith('/api/auth/2fa/') ||
           pathname.startsWith('/api/admin/security/');
         if (needsJsonBody && req.method !== 'GET' && !ct.includes('application/json')) {
-          // Allow empty-body POST on /api/auth/2fa/setup and /api/admin/security/backup-now
           const allowsEmpty =
-            pathname === '/api/auth/2fa/setup' || pathname === '/api/admin/security/backup-now';
+            pathname === '/api/auth/2fa/setup' ||
+            pathname === '/api/admin/security/backup-now' ||
+            pathname === '/api/attendance/check-out';
           if (!allowsEmpty) {
             sendJson(req, res, 415, { ok: false, error: 'Content-Type must be application/json.' });
             return;
@@ -1150,12 +1356,16 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // Real DB-aware Healthcheck (executes SELECT 1 on PostgreSQL or verifies disk storage)
     if (pathname === '/api/health' && req.method === 'GET') {
       const db = readDb();
-      sendJson(req, res, 200, {
-        ok: true,
+      const health = await storage.ping();
+      sendJson(req, res, health.ok ? 200 : 503, {
+        ok: health.ok,
         service: 'Bingwa Magari Used Operations Server',
         storageEngine: storage.engineName,
+        dbHealthy: health.ok,
+        dbLatencyMs: health.latencyMs ?? null,
         initialized: getStaffList(db).length > 0,
         authProtected: true,
         revision: typeof db?.revision === 'number' ? db.revision : 0,
@@ -1171,6 +1381,96 @@ const server = http.createServer(async (req, res) => {
         initialized: getStaffList(db).length > 0,
         turnstileSiteKey: TURNSTILE_SECRET_KEY && TURNSTILE_SITE_KEY ? TURNSTILE_SITE_KEY : null,
       });
+      return;
+    }
+
+    // Server-side rate-limited Password Reset Request (works on wiped shared office PCs without account enumeration)
+    if (pathname === '/api/auth/request-reset' && req.method === 'POST') {
+      const resetRate = checkRateLimit(
+        resetRateStore,
+        `reset:${clientIp}`,
+        RESET_RATE_MAX_REQUESTS,
+        RESET_RATE_WINDOW_MS
+      );
+      if (!resetRate.allowed) {
+        sendJson(
+          req,
+          res,
+          429,
+          { ok: false, error: 'Too many password reset requests. Please try again later.' },
+          { 'Retry-After': String(resetRate.retryAfterSec) }
+        );
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+        if (typeof body?.website === 'string' && body.website.trim().length > 0) {
+          sendJson(req, res, 403, { ok: false, error: 'Access denied.' });
+          return;
+        }
+        const norm = String(body?.identifier || '').trim().toLowerCase();
+        if (!norm) {
+          sendJson(req, res, 400, { ok: false, error: 'Enter your username, email, or phone number.' });
+          return;
+        }
+        const db = readDb();
+        const staffList = getStaffList(db);
+        const compactPhone = norm.replace(/\s+/g, '');
+        const found = staffList.find(
+          (s) =>
+            s.status !== 'Revoked' &&
+            (String(s.username || '').toLowerCase() === norm ||
+              String(s.email || '').toLowerCase() === norm ||
+              String(s.email || '').split('@')[0].toLowerCase() === norm ||
+              String(s.phone || '').replace(/\s+/g, '') === compactPhone)
+        );
+        if (found) {
+          const { dateIso, timeHm } = getTanzaniaServerDateTime();
+          await mutateDbInner((inner) => {
+            const role = (inner.roles || []).find((r) => r.id === found.roleId);
+            const ticket = {
+              id: `it_${crypto.randomBytes(6).toString('hex')}`,
+              date: dateIso,
+              officeId: found.officeId,
+              createdByStaffId: found.id,
+              deviceOrTopic: `Password Reset Request: ${found.fullName}`,
+              status: 'Open',
+              note: `${role?.name || 'Staff'} (${found.username || found.email}) requested a password reset at ${timeHm}.`,
+            };
+            const log = {
+              id: `log_${crypto.randomBytes(6).toString('hex')}`,
+              staffId: found.id,
+              officeId: found.officeId,
+              date: dateIso,
+              time: timeHm,
+              category: 'Access',
+              action: 'Requested password reset from IT Support',
+              details: `Account: ${found.username || found.email}`,
+            };
+            return {
+              ...inner,
+              staff: (inner.staff || []).map((s) =>
+                s.id === found.id ? { ...s, passwordResetRequestedAt: `${dateIso} ${timeHm}` } : s
+              ),
+              itTickets: [ticket, ...(inner.itTickets || [])],
+              activityLogs: [log, ...(inner.activityLogs || [])],
+            };
+          });
+          appendSecurityAudit('PASSWORD_RESET_REQUESTED', {
+            userId: found.id,
+            ip: clientIp,
+            device: getDeviceLabelHeader(req),
+          });
+        }
+        // Uniform anti-enumeration response regardless of whether account matched
+        sendJson(req, res, 200, {
+          ok: true,
+          message:
+            'If an active account matches those details, a password reset request has been sent to IT Support.',
+        });
+      } catch {
+        sendJson(req, res, 400, { ok: false, error: 'Invalid request payload.' });
+      }
       return;
     }
 
@@ -1215,14 +1515,20 @@ const server = http.createServer(async (req, res) => {
           device: getDeviceLabelHeader(req),
           storageEngine: storage.engineName,
         });
-        sendJson(req, res, 201, {
-          ok: true,
-          token,
-          expiresAt,
-          userId: savedDirector.id,
-          roleId: savedDirector.roleId,
-          revision: saved.revision,
-        });
+        sendJson(
+          req,
+          res,
+          201,
+          {
+            ok: true,
+            token,
+            expiresAt,
+            userId: savedDirector.id,
+            roleId: savedDirector.roleId,
+            revision: saved.revision,
+          },
+          { 'Set-Cookie': buildSessionSetCookieHeader(req, token) }
+        );
       } catch (err) {
         logServer('ERROR', 'Setup', 'Initial setup request failed', err);
         sendJson(req, res, 400, { ok: false, error: 'Invalid setup payload.' });
@@ -1230,7 +1536,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Sign In (Password + Optional Turnstile + Non-Boss 2FA + Strict 4-Attempt Lockout)
+    // Sign In (Password + Optional Turnstile + Non-Boss 2FA + Strict 4-Attempt Lockout + HttpOnly Cookie)
     if (pathname === '/api/auth/login' && req.method === 'POST') {
       const reqFp = getDeviceFingerprintHeader(req);
       const preKeys = [`ip:${clientIp}`, reqFp ? `fp:${reqFp}` : null];
@@ -1254,7 +1560,6 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
         const { identifier, password, website, turnstileToken, challengeToken, totpCode } = body || {};
 
-        // Honeypot trap catches automated bots filling hidden fields
         if (typeof website === 'string' && website.trim().length > 0) {
           const sec = forceLockKeys(preKeys, LOGIN_LOCKOUT_MS);
           appendSecurityAudit('BOT_HONEYPOT_LOCKED', { ip: clientIp, fp: reqFp });
@@ -1294,7 +1599,10 @@ const server = http.createServer(async (req, res) => {
           }
 
           const user = staffList.find((s) => s.id === challenge.sub);
-          const lockKeys = [...preKeys, user ? `acct:${String(user.email || user.username || user.id).toLowerCase()}` : null];
+          const lockKeys = [
+            ...preKeys,
+            user ? `acct:${String(user.email || user.username || user.id).toLowerCase()}` : null,
+          ];
           const acctLock = checkKeysLocked(lockKeys);
           if (acctLock.locked) {
             sendJson(
@@ -1368,17 +1676,22 @@ const server = http.createServer(async (req, res) => {
             ip: clientIp,
             device: getDeviceLabelHeader(req),
           });
-          sendJson(req, res, 200, {
-            ok: true,
-            token,
-            expiresAt,
-            userId: user.id,
-            roleId: user.roleId,
-          });
+          sendJson(
+            req,
+            res,
+            200,
+            {
+              ok: true,
+              token,
+              expiresAt,
+              userId: user.id,
+              roleId: user.roleId,
+            },
+            { 'Set-Cookie': buildSessionSetCookieHeader(req, token) }
+          );
           return;
         }
 
-        // Optional Cloudflare Turnstile verification (active when BINGWA_TURNSTILE_SECRET_KEY is configured)
         if (TURNSTILE_SECRET_KEY) {
           const tsOk = await verifyTurnstileToken(turnstileToken, clientIp);
           if (!tsOk) {
@@ -1509,13 +1822,19 @@ const server = http.createServer(async (req, res) => {
           ip: clientIp,
           device: getDeviceLabelHeader(req),
         });
-        sendJson(req, res, 200, {
-          ok: true,
-          token,
-          expiresAt,
-          userId: user.id,
-          roleId: user.roleId,
-        });
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            token,
+            expiresAt,
+            userId: user.id,
+            roleId: user.roleId,
+          },
+          { 'Set-Cookie': buildSessionSetCookieHeader(req, token) }
+        );
       } catch (err) {
         if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
           sendJson(req, res, 413, { ok: false, error: 'Login payload too large.' });
@@ -1524,6 +1843,197 @@ const server = http.createServer(async (req, res) => {
         logServer('WARN', 'Auth', 'Malformed login payload', err);
         sendJson(req, res, 400, { ok: false, error: 'Invalid login payload.' });
       }
+      return;
+    }
+
+    // Authoritative Server-Verified Attendance Check-In (enforces 80m Bingwa Magari Used geofence + server EAT clock + optional office IP allowlist)
+    if (pathname === '/api/attendance/check-in' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, { ok: false, error: auth.error || 'Authentication required.' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_AUTH_BODY_BYTES);
+        const db = auth.db || readDb();
+        const data = getDbData(db);
+        const offices = Array.isArray(data?.offices) ? data.offices : [];
+        const office =
+          offices.find((o) => o.id === body?.officeId) ||
+          offices.find((o) => o.id === auth.user.officeId) ||
+          offices[0];
+        if (!office) {
+          sendJson(req, res, 404, { ok: false, error: 'Configured office yard not found.' });
+          return;
+        }
+
+        const method =
+          body?.verificationMethod === 'Authorized Office PC'
+            ? 'Authorized Office PC'
+            : 'GPS Geofence';
+        let verifiedDistance = 0;
+
+        if (method === 'Authorized Office PC') {
+          if (!office.allowAuthorizedPcTerminal) {
+            sendJson(req, res, 403, {
+              ok: false,
+              error: `Office PC check-in is disabled for ${office.name || DEFAULT_YARD_NAME}. Use mobile GPS at the yard.`,
+            });
+            return;
+          }
+          if (OFFICE_ALLOWED_IPS.length > 0 && !OFFICE_ALLOWED_IPS.includes(clientIp)) {
+            appendSecurityAudit('OFFICE_PC_IP_REJECTED', {
+              userId: auth.user.id,
+              ip: clientIp,
+              officeId: office.id,
+            });
+            sendJson(req, res, 403, {
+              ok: false,
+              error: `Office PC check-in is only permitted from the authorized ${office.name || DEFAULT_YARD_NAME} office network.`,
+            });
+            return;
+          }
+          verifiedDistance = 4;
+        } else {
+          const lat = Number(body?.lat);
+          const lng = Number(body?.lng);
+          const acc = Number(body?.accuracyMeters);
+          if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+            sendJson(req, res, 400, { ok: false, error: 'Valid GPS coordinates are required for yard check-in.' });
+            return;
+          }
+          if (Number.isFinite(acc) && acc > MAX_ACCEPTABLE_GPS_ACCURACY_METERS) {
+            sendJson(req, res, 400, {
+              ok: false,
+              error: `GPS accuracy is too coarse (±${Math.round(acc)}m). Step into the open yard and retry.`,
+            });
+            return;
+          }
+          const geo = evaluateYardGeofence(lat, lng, office.lat, office.lng, office.radiusMeters);
+          if (!geo.inside) {
+            appendSecurityAudit('ATTENDANCE_OUTSIDE_GEOFENCE', {
+              userId: auth.user.id,
+              ip: clientIp,
+              distanceMeters: geo.distanceMeters,
+              northSouthMeters: geo.northSouthMeters,
+              eastWestMeters: geo.eastWestMeters,
+              limitMeters: geo.limitMeters,
+            });
+            sendJson(req, res, 403, {
+              ok: false,
+              distanceMeters: geo.distanceMeters,
+              error: `Outside ${office.name || DEFAULT_YARD_NAME} (${geo.limitMeters}m boundary). Current distance: ${geo.distanceMeters}m.`,
+            });
+            return;
+          }
+          verifiedDistance = geo.distanceMeters;
+        }
+
+        const { dateIso, timeHm, hour, minute } = getTanzaniaServerDateTime();
+        const existingAttendance = Array.isArray(data?.attendance) ? data.attendance : [];
+        const already = existingAttendance.find(
+          (a) => a.staffId === auth.user.id && a.date === dateIso
+        );
+        if (already) {
+          sendJson(req, res, 200, {
+            ok: true,
+            alreadyCheckedIn: true,
+            record: already,
+            revision: db.revision,
+            message: `Already signed in today at ${already.checkInTime}.`,
+          });
+          return;
+        }
+
+        const isLate = hour > 9 || (hour === 9 && minute > 0);
+        const record = {
+          id: `att_${crypto.randomBytes(6).toString('hex')}`,
+          staffId: auth.user.id,
+          officeId: office.id,
+          date: dateIso,
+          checkInTime: timeHm,
+          distanceMeters: verifiedDistance,
+          verificationMethod: method,
+          status: isLate ? 'Late' : 'Present',
+        };
+        const log = {
+          id: `log_${crypto.randomBytes(6).toString('hex')}`,
+          staffId: auth.user.id,
+          officeId: office.id,
+          date: dateIso,
+          time: timeHm,
+          category: 'Attendance',
+          action: `Checked in at ${office.name || DEFAULT_YARD_NAME}`,
+          details: `${method} • ${verifiedDistance}m • ${record.status}`,
+        };
+
+        const saved = await mutateDbInner((inner) => ({
+          ...inner,
+          attendance: [record, ...(inner.attendance || [])],
+          activityLogs: [log, ...(inner.activityLogs || [])],
+        }));
+
+        appendSecurityAudit('ATTENDANCE_CHECK_IN', {
+          userId: auth.user.id,
+          officeId: office.id,
+          method,
+          distanceMeters: verifiedDistance,
+          serverTime: `${dateIso} ${timeHm}`,
+          ip: clientIp,
+        });
+
+        sendJson(req, res, 200, {
+          ok: true,
+          record,
+          log,
+          revision: saved?.revision,
+          message: `Signed in at ${office.name || DEFAULT_YARD_NAME} (${timeHm}).`,
+        });
+      } catch {
+        sendJson(req, res, 400, { ok: false, error: 'Invalid check-in request.' });
+      }
+      return;
+    }
+
+    if (pathname === '/api/attendance/check-out' && req.method === 'POST') {
+      const auth = authenticateRequest(req);
+      if (!auth.ok || !auth.user) {
+        sendJson(req, res, auth.status || 401, { ok: false, error: auth.error || 'Authentication required.' });
+        return;
+      }
+      const { dateIso, timeHm } = getTanzaniaServerDateTime();
+      let updatedRecord = null;
+      const saved = await mutateDbInner((inner) => {
+        const list = Array.isArray(inner.attendance) ? inner.attendance : [];
+        const nextAtt = list.map((a) => {
+          if (a.staffId === auth.user.id && a.date === dateIso && !a.checkOutTime) {
+            updatedRecord = { ...a, checkOutTime: timeHm };
+            return updatedRecord;
+          }
+          return a;
+        });
+        if (!updatedRecord) return null;
+        const log = {
+          id: `log_${crypto.randomBytes(6).toString('hex')}`,
+          staffId: auth.user.id,
+          officeId: updatedRecord.officeId,
+          date: dateIso,
+          time: timeHm,
+          category: 'Attendance',
+          action: 'Signed out shift',
+          details: `Shift closed at ${timeHm}`,
+        };
+        return {
+          ...inner,
+          attendance: nextAtt,
+          activityLogs: [log, ...(inner.activityLogs || [])],
+        };
+      });
+      if (!updatedRecord) {
+        sendJson(req, res, 404, { ok: false, error: 'No active check-in found for today.' });
+        return;
+      }
+      sendJson(req, res, 200, { ok: true, record: updatedRecord, revision: saved?.revision });
       return;
     }
 
@@ -1637,10 +2147,16 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
       const auth = authenticateRequest(req);
       if (auth.ok && auth.session?.jti) {
-        revokedSessionJtis.add(auth.session.jti);
+        storage.revokeSessionJti(auth.session.jti, auth.session.exp);
         appendSecurityAudit('LOGOUT', { userId: auth.user?.id, ip: clientIp });
       }
-      sendJson(req, res, 200, { ok: true });
+      sendJson(
+        req,
+        res,
+        200,
+        { ok: true },
+        { 'Set-Cookie': buildClearSessionCookieHeader(req) }
+      );
       return;
     }
 
@@ -1665,6 +2181,7 @@ const server = http.createServer(async (req, res) => {
         encryptedBackupsEnabled: Boolean(BACKUP_ENCRYPTION_KEY),
         offsiteBackupConfigured: getOffsiteConfig().configured,
         webhookAlertsConfigured: Boolean((process.env.BINGWA_SECURITY_WEBHOOK_URL || '').trim()),
+        officeIpWhitelistActive: OFFICE_ALLOWED_IPS.length > 0,
         activeLockouts: listActiveLockouts(),
         twoFactorStaff: staffList
           .filter((s) => !isBossAccount(s) && s.status === 'Active')

@@ -7,7 +7,7 @@ const { Pool } = pg;
 /**
  * Dual-mode storage engine:
  * - When DATABASE_URL is configured (e.g. Railway PostgreSQL), persists workspace state,
- *   lockouts, and immutable security audit logs in PostgreSQL with ACID durability.
+ *   lockouts, revoked session JTIs, and immutable security audit logs in PostgreSQL with ACID durability.
  * - When DATABASE_URL is absent (local dev / test / disk-volume mode), falls back
  *   transparently to atomic local JSON/JSONL files.
  */
@@ -15,6 +15,7 @@ export function createStorageEngine({
   dataDir,
   stateFile,
   lockoutFile,
+  revokedFile,
   auditLogFile,
   loginLockoutMs,
   logServer,
@@ -25,6 +26,7 @@ export function createStorageEngine({
   let pool = null;
   let cachedState = null;
   const lockoutMap = new Map();
+  const revokedJtis = new Map(); // jti -> expiresAtMs
   let initialized = false;
 
   function readStateFromDisk() {
@@ -85,6 +87,45 @@ export function createStorageEngine({
     }
   }
 
+  function loadRevokedFromDisk() {
+    revokedJtis.clear();
+    try {
+      if (!revokedFile || !fs.existsSync(revokedFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(revokedFile, 'utf8'));
+      const now = Date.now();
+      if (parsed && typeof parsed === 'object') {
+        for (const [jti, exp] of Object.entries(parsed)) {
+          if (typeof exp === 'number' && exp > now) {
+            revokedJtis.set(jti, exp);
+          }
+        }
+      }
+    } catch (err) {
+      logServer('WARN', 'RevokedStore', 'Could not read persisted revoked sessions file', err);
+    }
+  }
+
+  function writeRevokedToDisk() {
+    if (!revokedFile) return;
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const obj = {};
+      const now = Date.now();
+      for (const [jti, exp] of revokedJtis.entries()) {
+        if (exp > now) {
+          obj[jti] = exp;
+        } else {
+          revokedJtis.delete(jti);
+        }
+      }
+      const tmp = `${revokedFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+      fs.renameSync(tmp, revokedFile);
+    } catch (err) {
+      logServer('WARN', 'RevokedStore', 'Failed to persist revoked sessions to disk', err);
+    }
+  }
+
   async function init() {
     if (initialized) return;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -92,6 +133,7 @@ export function createStorageEngine({
     if (!usePostgres) {
       cachedState = readStateFromDisk();
       loadLockoutsFromDisk();
+      loadRevokedFromDisk();
       initialized = true;
       logServer('INFO', 'Storage', `Using atomic disk storage at ${dataDir}`);
       return;
@@ -122,6 +164,10 @@ export function createStorageEngine({
         attempts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
         locked_until BIGINT NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS bingwa_revoked_sessions (
+        jti TEXT PRIMARY KEY,
+        expires_at BIGINT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS bingwa_security_audit (
         id BIGSERIAL PRIMARY KEY,
         ts TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -137,7 +183,6 @@ export function createStorageEngine({
     if (stateRes.rows.length > 0 && stateRes.rows[0].payload) {
       cachedState = stateRes.rows[0].payload;
     } else {
-      // One-time automatic migration if migrating from disk file to Railway Postgres
       const diskState = readStateFromDisk();
       if (diskState) {
         cachedState = diskState;
@@ -166,8 +211,74 @@ export function createStorageEngine({
       }
     }
 
+    await pool.query('DELETE FROM bingwa_revoked_sessions WHERE expires_at <= $1', [now]);
+    const revRes = await pool.query('SELECT jti, expires_at FROM bingwa_revoked_sessions');
+    revokedJtis.clear();
+    for (const row of revRes.rows) {
+      const exp = Number(row.expires_at) || 0;
+      if (exp > now) revokedJtis.set(row.jti, exp);
+    }
+
     initialized = true;
     logServer('INFO', 'Storage', 'Connected to PostgreSQL storage backend (ACID persistent)');
+  }
+
+  function isSessionRevoked(jti) {
+    if (!jti) return false;
+    const exp = revokedJtis.get(jti);
+    if (!exp) return false;
+    if (Date.now() >= exp) {
+      revokedJtis.delete(jti);
+      return false;
+    }
+    return true;
+  }
+
+  function revokeSessionJti(jti, expiresAtMs) {
+    if (!jti) return;
+    const exp = typeof expiresAtMs === 'number' && expiresAtMs > Date.now()
+      ? expiresAtMs
+      : Date.now() + 8 * 60 * 60 * 1000;
+    revokedJtis.set(jti, exp);
+
+    if (usePostgres && pool) {
+      void pool
+        .query(
+          `INSERT INTO bingwa_revoked_sessions (jti, expires_at)
+           VALUES ($1, $2)
+           ON CONFLICT (jti) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+          [jti, exp]
+        )
+        .catch((err) => logServer('WARN', 'RevokedStore', 'Failed to persist revoked JTI to PG', err));
+    } else {
+      writeRevokedToDisk();
+    }
+  }
+
+  async function ping() {
+    const start = Date.now();
+    if (usePostgres && pool) {
+      try {
+        await pool.query('SELECT 1');
+        return { ok: true, engine: 'postgresql', latencyMs: Date.now() - start };
+      } catch (err) {
+        return {
+          ok: false,
+          engine: 'postgresql',
+          error: err instanceof Error ? err.message : 'Database ping failed',
+        };
+      }
+    }
+    try {
+      fs.accessSync(dataDir, fs.constants.R_OK | fs.constants.W_OK);
+      return { ok: true, engine: 'disk-json', latencyMs: Date.now() - start };
+    } catch (err) {
+      return {
+        ok: false,
+        engine: 'disk-json',
+        error: err instanceof Error ? err.message : 'Data directory inaccessible',
+      };
+    }
   }
 
   function readStateSync() {
@@ -314,8 +425,11 @@ export function createStorageEngine({
     usePostgres,
     lockoutMap,
     init,
+    ping,
     readStateSync,
     saveState,
+    isSessionRevoked,
+    revokeSessionJti,
     persistLockoutsAsync,
     deleteLockoutKeyAsync,
     clearAllLockoutsAsync,

@@ -6,6 +6,7 @@ import { useNotifications } from '../context/NotificationContext';
 import { useLocalTodayIso } from '../hooks/useLocalTodayIso';
 import {
   calculateDistanceMeters,
+  evaluateYardBounds,
   requestCurrentCoordinates,
 } from '../utils/geofence';
 
@@ -57,9 +58,28 @@ export function AttendancePage() {
       const { office, distanceMeters } = findNearestOffice(coords.lat, coords.lng);
       if (!office) return;
 
-      recordCheckIn({
+      const bounds = evaluateYardBounds(
+        coords.lat,
+        coords.lng,
+        office.lat,
+        office.lng,
+        office.radiusMeters
+      );
+      if (!bounds.inside) {
+        notify({
+          title: 'Outside Yard Boundary',
+          message: `You are ${bounds.distanceMeters}m away from ${office.name} (${bounds.limitMeters}m boundary). Please sign in at the yard.`,
+          tone: 'danger',
+        });
+        return;
+      }
+
+      await recordCheckIn({
         officeId: office.id,
         distanceMeters,
+        lat: coords.lat,
+        lng: coords.lng,
+        accuracyMeters: coords.accuracyMeters,
         verificationMethod: 'GPS Geofence',
       });
     } catch (err) {
@@ -77,7 +97,7 @@ export function AttendancePage() {
     }
   };
 
-  const handleAuthorizedPcSignIn = () => {
+  const handleAuthorizedPcSignIn = async () => {
     const targetOffice =
       offices.find((o) => o.id === currentUser?.officeId) || offices[0];
     if (!targetOffice) return;
@@ -89,7 +109,7 @@ export function AttendancePage() {
       });
       return;
     }
-    recordCheckIn({
+    await recordCheckIn({
       officeId: targetOffice.id,
       distanceMeters: 4,
       verificationMethod: 'Authorized Office PC',
@@ -132,7 +152,7 @@ export function AttendancePage() {
             {!myTodayRecord.checkOutTime && (
               <button
                 type="button"
-                onClick={recordCheckOut}
+                onClick={() => void recordCheckOut()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#86EFAC] hover:bg-[#DCFCE7] text-[#14532D] text-xs font-semibold cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -156,7 +176,7 @@ export function AttendancePage() {
           {defaultOffice?.allowAuthorizedPcTerminal && (
             <button
               type="button"
-              onClick={handleAuthorizedPcSignIn}
+              onClick={() => void handleAuthorizedPcSignIn()}
               className="inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white border border-[#E2E8F0] hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-semibold cursor-pointer transition-colors"
             >
               <Monitor className="w-4 h-4 text-[#16A34A]" />

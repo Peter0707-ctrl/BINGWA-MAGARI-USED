@@ -237,14 +237,14 @@ export function LoginScreen(_props: LoginScreenProps) {
     }
   };
 
-  const handleRequestReset = () => {
+  const handleRequestReset = async () => {
     setErrorMessage(null);
     setResetSuccess(null);
     if (!identifier.trim()) {
       setErrorMessage('Enter your username, email, or phone above first, then click Forgot Password.');
       return;
     }
-    const res = requestPasswordReset(identifier);
+    const res = await requestPasswordReset(identifier, honeypot);
     if (res.ok) {
       setResetSuccess(res.message);
     } else {
@@ -424,7 +424,7 @@ export function LoginScreen(_props: LoginScreenProps) {
                     </label>
                     <button
                       type="button"
-                      onClick={handleRequestReset}
+                      onClick={() => void handleRequestReset()}
                       className="text-[11px] font-semibold text-[#15803D] hover:underline cursor-pointer"
                     >
                       {t('login_forgot')}

@@ -10,7 +10,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { requestCurrentCoordinates } from '../utils/geofence';
+import { BINGWA_YARD_LOCATION, requestCurrentCoordinates } from '../utils/geofence';
 import { validatePasswordStrength } from '../utils/security';
 import { isValidEmail, isValidPhone } from '../utils/validation';
 import { AppFooter } from './AppFooter';
@@ -19,11 +19,11 @@ import { LanguageSwitch } from './LanguageSwitch';
 export function InitialSetupScreen() {
   const { initializeWorkspace } = useApp();
 
-  const [officeName, setOfficeName] = useState('Magomeni Main Yard');
-  const [officeAddress, setOfficeAddress] = useState('');
-  const [officeLat, setOfficeLat] = useState('-6.800704');
-  const [officeLng, setOfficeLng] = useState('39.251884');
-  const [officeRadius, setOfficeRadius] = useState('50');
+  const [officeName, setOfficeName] = useState<string>(BINGWA_YARD_LOCATION.name);
+  const [officeAddress, setOfficeAddress] = useState<string>(BINGWA_YARD_LOCATION.address);
+  const [officeLat, setOfficeLat] = useState<string>(BINGWA_YARD_LOCATION.lat.toFixed(6));
+  const [officeLng, setOfficeLng] = useState<string>(BINGWA_YARD_LOCATION.lng.toFixed(6));
+  const [officeRadius, setOfficeRadius] = useState<string>(String(BINGWA_YARD_LOCATION.boundaryMeters));
   const [pinningGps, setPinningGps] = useState(false);
 
   const [directorName, setDirectorName] = useState('');
@@ -179,7 +179,7 @@ export function InitialSetupScreen() {
                     type="text"
                     value={officeName}
                     onChange={(e) => setOfficeName(e.target.value)}
-                    placeholder="e.g. Magomeni Main Yard"
+                    placeholder="e.g. Bingwa Magari Used"
                     className="w-full px-3 py-2 rounded-xl bg-white border border-[#CBD5E1] text-xs focus:border-[#22C55E] focus:outline-none"
                   />
                 </div>
@@ -222,7 +222,7 @@ export function InitialSetupScreen() {
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-[#64748B] mb-1">
-                    Check-In Radius (m)
+                    Yard Boundary (m — L &amp; W)
                   </label>
                   <input
                     type="number"

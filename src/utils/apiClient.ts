@@ -1,7 +1,8 @@
 import { getDeviceFingerprint, getDeviceSummaryLabel } from './fingerprint';
 import { logWarn } from './logger';
 
-const AUTH_TOKEN_KEY = 'bingwa_server_auth_token_v1';
+const SERVER_SESSION_FLAG_KEY = 'bingwa_server_session_active_v1';
+const LEGACY_TOKEN_KEY = 'bingwa_server_auth_token_v1';
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 export interface ApiResult<T = unknown> {
@@ -11,25 +12,41 @@ export interface ApiResult<T = unknown> {
   error?: string;
 }
 
-export function getStoredServerToken(): string | null {
+/**
+ * Same-origin browser sessions authenticate via an HttpOnly, SameSite=Strict cookie
+ * set by server/index.mjs so JavaScript (and any potential XSS) cannot read the raw secret.
+ * We store only a non-sensitive boolean indicator in sessionStorage.
+ */
+export function hasActiveServerSession(): boolean {
   try {
-    return sessionStorage.getItem(AUTH_TOKEN_KEY);
+    return sessionStorage.getItem(SERVER_SESSION_FLAG_KEY) === '1';
   } catch (err) {
-    logWarn('ApiClient', 'Unable to read session auth token', err);
-    return null;
+    logWarn('ApiClient', 'Unable to read server session flag', err);
+    return false;
   }
 }
 
-export function setStoredServerToken(token: string | null): void {
+export function setActiveServerSession(active: boolean): void {
   try {
-    if (token) {
-      sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+    // Always purge any legacy raw token key from sessionStorage
+    sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+    if (active) {
+      sessionStorage.setItem(SERVER_SESSION_FLAG_KEY, '1');
     } else {
-      sessionStorage.removeItem(AUTH_TOKEN_KEY);
+      sessionStorage.removeItem(SERVER_SESSION_FLAG_KEY);
     }
   } catch (err) {
-    logWarn('ApiClient', 'Unable to store session auth token', err);
+    logWarn('ApiClient', 'Unable to update server session flag', err);
   }
+}
+
+// Backwards-compatible aliases kept internal so existing call sites stay minimal
+export function getStoredServerToken(): string | null {
+  return hasActiveServerSession() ? 'cookie-session' : null;
+}
+
+export function setStoredServerToken(token: string | null): void {
+  setActiveServerSession(Boolean(token));
 }
 
 export function resolveApiBaseUrl(explicitBase?: string): string {
@@ -53,7 +70,6 @@ export async function apiRequest<T = unknown>(
   } = {}
 ): Promise<ApiResult<T>> {
   const { method = 'GET', body, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
-  const authToken = options.token !== undefined ? options.token : getStoredServerToken();
   const base = resolveApiBaseUrl(baseUrl);
   const url = `${base}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
 
@@ -69,14 +85,20 @@ export async function apiRequest<T = unknown>(
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    if (authToken && authToken.trim()) {
-      headers.Authorization = `Bearer ${authToken.trim()}`;
+    // Only send explicit Authorization header for external API tokens (same-origin uses HttpOnly cookie)
+    if (
+      typeof options.token === 'string' &&
+      options.token.trim() &&
+      options.token !== 'cookie-session'
+    ) {
+      headers.Authorization = `Bearer ${options.token.trim()}`;
     }
 
     const res = await fetch(url, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      credentials: 'same-origin',
       signal: controller.signal,
       cache: 'no-store',
     });

@@ -1,3 +1,13 @@
+// Bingwa Magari Used — Exact yard location: 6°48'02.5"S 39°15'06.8"E (80m length & width boundary)
+export const BINGWA_YARD_LOCATION = {
+  name: 'Bingwa Magari Used',
+  address: 'Bingwa Magari Used, Magomeni, Dar es Salaam',
+  dmsLabel: `6°48'02.5"S 39°15'06.8"E`,
+  lat: -6.800694,
+  lng: 39.251889,
+  boundaryMeters: 80,
+} as const;
+
 export function calculateDistanceMeters(
   lat1: number,
   lng1: number,
@@ -18,12 +28,52 @@ export function calculateDistanceMeters(
   return Math.round(R * c * 10) / 10;
 }
 
+/**
+ * Evaluates whether coordinates fall inside the yard's length & width boundary (default 80m x 80m
+ * around Bingwa Magari Used) AND circular radius.
+ */
+export function evaluateYardBounds(
+  userLat: number,
+  userLng: number,
+  yardLat: number,
+  yardLng: number,
+  limitMeters: number = BINGWA_YARD_LOCATION.boundaryMeters
+): {
+  inside: boolean;
+  distanceMeters: number;
+  northSouthMeters: number;
+  eastWestMeters: number;
+  limitMeters: number;
+} {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(userLat - yardLat);
+  const dLng = toRad(userLng - yardLng);
+  const avgLat = toRad((userLat + yardLat) / 2);
+
+  const northSouthMeters = Math.round(Math.abs(dLat * R) * 10) / 10;
+  const eastWestMeters = Math.round(Math.abs(dLng * Math.cos(avgLat) * R) * 10) / 10;
+  const distanceMeters = calculateDistanceMeters(userLat, userLng, yardLat, yardLng);
+  const maxLimit = Math.max(15, Math.min(500, Number(limitMeters) || BINGWA_YARD_LOCATION.boundaryMeters));
+
+  return {
+    inside:
+      northSouthMeters <= maxLimit &&
+      eastWestMeters <= maxLimit &&
+      distanceMeters <= maxLimit,
+    distanceMeters,
+    northSouthMeters,
+    eastWestMeters,
+    limitMeters: maxLimit,
+  };
+}
+
 export function getFriendlyGeolocationMessage(code?: number): string {
   switch (code) {
     case 1:
-      return 'Location permission was declined in your browser. Please allow location access to verify you are within the 50m office boundary, or sign in via an Authorized Office PC.';
+      return 'Location permission was declined in your browser. Please allow location access to verify you are within the 80m Bingwa Magari Used yard boundary, or sign in via an Authorized Office PC.';
     case 2:
-      return 'Your device could not lock onto a GPS signal indoors. Try moving closer to a window or use the Authorized Office PC option.';
+      return 'Your device could not lock onto a GPS signal indoors. Try stepping into the open yard or use the Authorized Office PC option.';
     case 3:
       return 'Location check timed out before finding a signal. Please try again or use an Authorized Office PC.';
     default:

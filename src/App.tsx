@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Download, X } from 'lucide-react';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { AppLayout } from './components/AppLayout';
@@ -9,24 +9,69 @@ import { PwaUpdateBanner } from './components/PwaUpdateBanner';
 import { AppProvider, useApp } from './context/AppContext';
 import { LanguageProvider } from './context/LanguageContext';
 import { NotificationProvider, useNotifications } from './context/NotificationContext';
-import { AppointmentsTasksPage } from './pages/AppointmentsTasksPage';
-import { AttendancePage } from './pages/AttendancePage';
-import { BossProfitPage } from './pages/BossProfitPage';
-import { CopetraPage } from './pages/CopetraPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { DealPipelinePage } from './pages/DealPipelinePage';
-import { ExpensesPage } from './pages/ExpensesPage';
-import { FinanceReconciliationPage } from './pages/FinanceReconciliationPage';
-import { ItSupportPage } from './pages/ItSupportPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { SalesLipaPolepolePage } from './pages/SalesLipaPolepolePage';
-import { SettingsPage } from './pages/SettingsPage';
-import { StaffAccessPage } from './pages/StaffAccessPage';
-import { VehiclesKeysPage } from './pages/VehiclesKeysPage';
-import { YardOperationsPage } from './pages/YardOperationsPage';
 import type { ActivePage } from './types/app';
 import { subscribeSystemErrors } from './utils/logger';
 import { canAccessPage } from './utils/permissions';
+
+// Route-level code splitting: staff devices download only the pages they open (faster on 3G/4G mobile)
+const AppointmentsTasksPage = lazy(() =>
+  import('./pages/AppointmentsTasksPage').then((m) => ({ default: m.AppointmentsTasksPage }))
+);
+const AttendancePage = lazy(() =>
+  import('./pages/AttendancePage').then((m) => ({ default: m.AttendancePage }))
+);
+const BossProfitPage = lazy(() =>
+  import('./pages/BossProfitPage').then((m) => ({ default: m.BossProfitPage }))
+);
+const CopetraPage = lazy(() =>
+  import('./pages/CopetraPage').then((m) => ({ default: m.CopetraPage }))
+);
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+);
+const DealPipelinePage = lazy(() =>
+  import('./pages/DealPipelinePage').then((m) => ({ default: m.DealPipelinePage }))
+);
+const ExpensesPage = lazy(() =>
+  import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage }))
+);
+const FinanceReconciliationPage = lazy(() =>
+  import('./pages/FinanceReconciliationPage').then((m) => ({
+    default: m.FinanceReconciliationPage,
+  }))
+);
+const ItSupportPage = lazy(() =>
+  import('./pages/ItSupportPage').then((m) => ({ default: m.ItSupportPage }))
+);
+const ReportsPage = lazy(() =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
+);
+const SalesLipaPolepolePage = lazy(() =>
+  import('./pages/SalesLipaPolepolePage').then((m) => ({ default: m.SalesLipaPolepolePage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const StaffAccessPage = lazy(() =>
+  import('./pages/StaffAccessPage').then((m) => ({ default: m.StaffAccessPage }))
+);
+const VehiclesKeysPage = lazy(() =>
+  import('./pages/VehiclesKeysPage').then((m) => ({ default: m.VehiclesKeysPage }))
+);
+const YardOperationsPage = lazy(() =>
+  import('./pages/YardOperationsPage').then((m) => ({ default: m.YardOperationsPage }))
+);
+
+function PageLoadingFallback() {
+  return (
+    <div className="min-h-[260px] flex items-center justify-center p-6">
+      <div className="flex items-center gap-2.5 text-xs font-semibold text-[#475569]">
+        <span className="w-4 h-4 rounded-full border-2 border-[#4ADE80] border-t-transparent animate-spin" />
+        <span>Loading workspace...</span>
+      </div>
+    </div>
+  );
+}
 
 const PWA_SEEN_KEY = 'bingwa_pwa_prompt_seen';
 
@@ -174,44 +219,46 @@ function WorkspaceShell() {
         )
       ) : (
         <AppLayout activePage={effectivePage} onNavigate={setActivePage}>
-          {effectivePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} />}
-          {effectivePage === 'attendance' && <AttendancePage />}
-          {effectivePage === 'reports' && <ReportsPage onNavigate={setActivePage} />}
-          {effectivePage === 'copetra' && currentRole?.id === 'role-boss' && (
-            <CopetraPage />
-          )}
-          {(effectivePage === 'deal_pipeline' || effectivePage === 'buy_in') && (
-            <DealPipelinePage
-              key={effectivePage}
-              initialMode={effectivePage === 'buy_in' ? 'buy_in' : 'buyer'}
-            />
-          )}
-          {effectivePage === 'boss_profit' && currentRole?.id === 'role-boss' && (
-            <BossProfitPage />
-          )}
-          {effectivePage === 'yard_ops' && <YardOperationsPage />}
-          {effectivePage === 'finance' && canAccessPage('finance', currentRole, hasPermission) && (
-            <FinanceReconciliationPage />
-          )}
-          {effectivePage === 'operations' && <AppointmentsTasksPage />}
-          {effectivePage === 'it' && hasPermission('manage_it_assets') && (
-            <ItSupportPage key="it-support" section="support" />
-          )}
-          {effectivePage === 'it_accounts' && hasPermission('manage_it_assets') && (
-            <ItSupportPage key="it-accounts" section="accounts" />
-          )}
-          {effectivePage === 'it_roles' && hasPermission('manage_it_assets') && (
-            <ItSupportPage key="it-roles" section="roles" />
-          )}
-          {effectivePage === 'staff' && hasPermission('manage_staff_access') && (
-            <StaffAccessPage />
-          )}
-          {effectivePage === 'vehicles' && <VehiclesKeysPage />}
-          {effectivePage === 'sales' && <SalesLipaPolepolePage />}
-          {effectivePage === 'expenses' && <ExpensesPage />}
-          {effectivePage === 'settings' && hasPermission('manage_office_settings') && (
-            <SettingsPage />
-          )}
+          <Suspense fallback={<PageLoadingFallback />}>
+            {effectivePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} />}
+            {effectivePage === 'attendance' && <AttendancePage />}
+            {effectivePage === 'reports' && <ReportsPage onNavigate={setActivePage} />}
+            {effectivePage === 'copetra' && currentRole?.id === 'role-boss' && (
+              <CopetraPage />
+            )}
+            {(effectivePage === 'deal_pipeline' || effectivePage === 'buy_in') && (
+              <DealPipelinePage
+                key={effectivePage}
+                initialMode={effectivePage === 'buy_in' ? 'buy_in' : 'buyer'}
+              />
+            )}
+            {effectivePage === 'boss_profit' && currentRole?.id === 'role-boss' && (
+              <BossProfitPage />
+            )}
+            {effectivePage === 'yard_ops' && <YardOperationsPage />}
+            {effectivePage === 'finance' && canAccessPage('finance', currentRole, hasPermission) && (
+              <FinanceReconciliationPage />
+            )}
+            {effectivePage === 'operations' && <AppointmentsTasksPage />}
+            {effectivePage === 'it' && hasPermission('manage_it_assets') && (
+              <ItSupportPage key="it-support" section="support" />
+            )}
+            {effectivePage === 'it_accounts' && hasPermission('manage_it_assets') && (
+              <ItSupportPage key="it-accounts" section="accounts" />
+            )}
+            {effectivePage === 'it_roles' && hasPermission('manage_it_assets') && (
+              <ItSupportPage key="it-roles" section="roles" />
+            )}
+            {effectivePage === 'staff' && hasPermission('manage_staff_access') && (
+              <StaffAccessPage />
+            )}
+            {effectivePage === 'vehicles' && <VehiclesKeysPage />}
+            {effectivePage === 'sales' && <SalesLipaPolepolePage />}
+            {effectivePage === 'expenses' && <ExpensesPage />}
+            {effectivePage === 'settings' && hasPermission('manage_office_settings') && (
+              <SettingsPage />
+            )}
+          </Suspense>
         </AppLayout>
       )}
 
