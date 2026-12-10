@@ -47,6 +47,7 @@ import { LanguageSwitch } from './LanguageSwitch';
 interface AppLayoutProps {
   activePage: ActivePage;
   onNavigate: (page: ActivePage) => void;
+  attendanceGateLocked?: boolean;
   children: ReactNode;
 }
 
@@ -83,6 +84,7 @@ const NAV_ITEMS: NavItem[] = [
 export function AppLayout({
   activePage,
   onNavigate,
+  attendanceGateLocked = false,
   children,
 }: AppLayoutProps) {
   const {
@@ -297,6 +299,7 @@ export function AppLayout({
             {visibleNav.map((item) => {
               const Icon = item.icon;
               const isActive = activePage === item.id;
+              const isLockedByAttendance = attendanceGateLocked && item.id !== 'attendance';
               const label =
                 item.id === 'attendance' && currentRole?.id === 'role-boss'
                   ? t('nav_staff_attendance')
@@ -305,24 +308,36 @@ export function AppLayout({
                 <button
                   key={item.id}
                   type="button"
-                  title={label}
+                  disabled={isLockedByAttendance}
+                  title={
+                    isLockedByAttendance
+                      ? 'Sign morning attendance first to unlock workspace'
+                      : label
+                  }
                   onClick={() => {
+                    if (isLockedByAttendance) return;
                     onNavigate(item.id);
                     setMobileMenuOpen(false);
                   }}
-                  className={`w-full flex items-center rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  className={`w-full flex items-center rounded-xl text-sm font-medium transition-colors ${
                     sidebarCollapsed
                       ? 'gap-2.5 px-3 py-2 md:justify-center md:px-2'
                       : 'gap-2.5 px-3 py-2'
                   } ${
-                    isActive
-                      ? 'bg-[#DCFCE7] text-[#14532D] border border-[#BBF7D0] font-semibold'
-                      : 'text-[#475569] hover:bg-white hover:text-[#0F172A] border border-transparent'
+                    isLockedByAttendance
+                      ? 'opacity-45 cursor-not-allowed text-[#94A3B8] border border-transparent'
+                      : isActive
+                        ? 'cursor-pointer bg-[#DCFCE7] text-[#14532D] border border-[#BBF7D0] font-semibold'
+                        : 'cursor-pointer text-[#475569] hover:bg-white hover:text-[#0F172A] border border-transparent'
                   }`}
                 >
                   <Icon
                     className={`w-4 h-4 shrink-0 ${
-                      isActive ? 'text-[#15803D]' : 'text-[#64748B]'
+                      isLockedByAttendance
+                        ? 'text-[#94A3B8]'
+                        : isActive
+                          ? 'text-[#15803D]'
+                          : 'text-[#64748B]'
                     }`}
                   />
                   <span
@@ -330,6 +345,13 @@ export function AppLayout({
                   >
                     {label}
                   </span>
+                  {isLockedByAttendance && (
+                    <Lock
+                      className={`w-3.5 h-3.5 ml-auto text-[#94A3B8] shrink-0 ${
+                        sidebarCollapsed ? 'md:hidden' : ''
+                      }`}
+                    />
+                  )}
                   {item.id === 'boss_profit' && pendingBossProfitDaysCount > 0 && (
                     <span
                       title={`${pendingBossProfitDaysCount} day(s) with unfinished Boss Profit`}

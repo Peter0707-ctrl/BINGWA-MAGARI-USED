@@ -9,6 +9,7 @@ import { PwaUpdateBanner } from './components/PwaUpdateBanner';
 import { AppProvider, useApp } from './context/AppContext';
 import { LanguageProvider } from './context/LanguageContext';
 import { NotificationProvider, useNotifications } from './context/NotificationContext';
+import { useLocalTodayIso } from './hooks/useLocalTodayIso';
 import type { ActivePage } from './types/app';
 import { subscribeSystemErrors } from './utils/logger';
 import { canAccessPage } from './utils/permissions';
@@ -112,8 +113,9 @@ function triggerSilentPulse(): void {
 }
 
 function WorkspaceShell() {
-  const { currentUser, currentRole, isInitialized, hasPermission } = useApp();
+  const { currentUser, currentRole, attendance, isInitialized, hasPermission } = useApp();
   const { notify } = useNotifications();
+  const todayIso = useLocalTodayIso();
   const { isInstalled: isStandalonePwa, canNativeInstall, isIos, installApp } = usePwaInstall();
 
   useEffect(() => {
@@ -148,12 +150,24 @@ function WorkspaceShell() {
     return () => window.clearTimeout(timer);
   }, [canNativeInstall, currentUser, introDone, isIos, isStandalonePwa, promptDismissed]);
 
+  // Mandatory Morning Attendance Check-In Gate:
+  // Every staff member (except Director / Boss) must sign attendance each morning before starting work.
+  const requiresMorningAttendance = useMemo(() => {
+    if (!currentUser) return false;
+    if (currentRole?.id === 'role-boss' || currentUser.isPrimaryDirector) return false;
+    const checkedInToday = attendance.some(
+      (a) => a.staffId === currentUser.id && a.date === todayIso && Boolean(a.checkInTime)
+    );
+    return !checkedInToday;
+  }, [attendance, currentRole, currentUser, todayIso]);
+
   const effectivePage: ActivePage = useMemo(() => {
     if (!currentUser) return 'dashboard';
+    if (requiresMorningAttendance) return 'attendance';
     return canAccessPage(activePage, currentRole, hasPermission, currentUser)
       ? activePage
       : 'dashboard';
-  }, [activePage, currentRole, currentUser, hasPermission]);
+  }, [activePage, currentRole, currentUser, hasPermission, requiresMorningAttendance]);
 
   const handleInstallPwa = async () => {
     if (installingPwa) return;
@@ -205,7 +219,11 @@ function WorkspaceShell() {
           <LoginScreen onReplayIntro={() => setIntroDone(false)} />
         )
       ) : (
-        <AppLayout activePage={effectivePage} onNavigate={setActivePage}>
+        <AppLayout
+          activePage={effectivePage}
+          onNavigate={setActivePage}
+          attendanceGateLocked={requiresMorningAttendance}
+        >
           <Suspense fallback={<PageLoadingFallback />}>
             {effectivePage === 'dashboard' && <DashboardPage onNavigate={setActivePage} />}
             {effectivePage === 'attendance' && <AttendancePage />}

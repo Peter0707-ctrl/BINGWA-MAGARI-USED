@@ -1337,7 +1337,7 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
               </p>
             </div>
 
-            {isBoss && (
+            {(isBoss || isSales) && (
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {initialMode === 'buy_in' ? (
                   <button
@@ -1345,6 +1345,9 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                     onClick={() => {
                       setIntakeMode('buy_in');
                       setHasNewBroker(false);
+                      if (isSales && currentUser?.id) {
+                        setNewAssignedStaffId(currentUser.id);
+                      }
                       setShowNewClientModal(true);
                     }}
                     className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#FEF3C7] border border-[#F59E0B] hover:bg-[#FDE68A] text-[#92400E] font-bold text-sm transition-colors cursor-pointer"
@@ -1358,6 +1361,9 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
                     onClick={() => {
                       setIntakeMode('buyer');
                       setHasNewBroker(false);
+                      if (isSales && currentUser?.id) {
+                        setNewAssignedStaffId(currentUser.id);
+                      }
                       setShowNewClientModal(true);
                     }}
                     className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#4ADE80] hover:bg-[#22C55E] text-[#052E16] font-semibold text-sm transition-colors cursor-pointer"
@@ -4740,7 +4746,7 @@ export function DealPipelinePage({ initialMode = 'buyer' }: DealPipelinePageProp
       )}
 
       {/* Modal: Boss New Client Intake */}
-      {showNewClientModal && isBoss && (
+      {showNewClientModal && (isBoss || isSales) && (
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
           <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-[#F1F5F9] pb-3">

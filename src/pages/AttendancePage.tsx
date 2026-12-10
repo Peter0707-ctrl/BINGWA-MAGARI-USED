@@ -121,6 +121,21 @@ export function AttendancePage() {
 
   return (
     <div className="space-y-6">
+      {/* Mandatory Morning Check-In Notice when staff has not signed in today */}
+      {!isBoss && !myTodayRecord?.checkInTime && (
+        <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#F59E0B] p-4 flex items-start gap-3">
+          <ShieldCheck className="w-5 h-5 text-[#B45309] shrink-0 mt-0.5" />
+          <div>
+            <p className="text-sm font-bold text-[#92400E]">
+              Morning Attendance Required Before Starting Work
+            </p>
+            <p className="text-xs text-[#B45309] mt-0.5">
+              Please tap <strong>Sign In Now</strong> below upon arrival at Bingwa Magari Used. Your workspace menus (Pipeline, Sales, Reports, etc.) will unlock automatically as soon as your morning attendance is recorded for today ({today}).
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Top: Clean Automatic Sign-In Card (Staff only — Boss monitors staff attendance below) */}
       {!isBoss && (
         <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 space-y-4">
